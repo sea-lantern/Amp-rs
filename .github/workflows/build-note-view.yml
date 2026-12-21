@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -50,3 +50,16 @@ jobs:
           name: amp-rs-note-view-windows-x86_64
           path: target/release/amp-rs.exe
           retention-days: 14
+
+      - name: Publish exe to the note-view-build branch (for local testing)
+        run: |
+          $sha = git rev-parse --short HEAD
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target/release/amp-rs.exe out/amp-rs.exe
+          Set-Location out
+          git init -q -b note-view-build
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add amp-rs.exe
+          git commit -q -m "Note View test build from $sha"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" note-view-build
