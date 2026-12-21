@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::asio_host::{
     AsioConfig, DEFAULT_ASIO_DEVICE_HINT, DEFAULT_INPUT_CHANNEL_INDEX, OutputMode,
 };
+use crate::dsp::note_view::TuningPreset;
 use crate::dsp::processor::DEFAULT_IR_PARTITION_SIZE;
 use crate::preset::Preset;
 use crate::recorder::TimeSignature;
@@ -70,6 +71,10 @@ pub struct UiConfig {
     pub show_optional_fx: bool,
     pub show_youtube_panel: bool,
     pub show_recorder_panel: bool,
+    /// Played-note / chord view with fretboard.
+    pub show_note_view: bool,
+    /// Tuning used to map detected pitches onto the fretboard.
+    pub note_view_tuning: TuningPreset,
 }
 
 /// Persisted Recorder, Playback & Metronome preferences.
@@ -297,6 +302,8 @@ mod tests {
         orig.ui.show_optional_fx = true;
         orig.ui.show_youtube_panel = true;
         orig.ui.show_recorder_panel = true;
+        orig.ui.show_note_view = true;
+        orig.ui.note_view_tuning = TuningPreset::HalfStepDown;
         orig.recorder.bpm = 135.0;
         orig.recorder.time_signature = TimeSignature::THREE_FOUR;
         orig.recorder.count_in_bars = 2;
@@ -332,6 +339,8 @@ mod tests {
         assert_eq!(parsed.ir_partition_size, DEFAULT_IR_PARTITION_SIZE);
         assert!(!parsed.ui.show_tuner);
         assert!(!parsed.ui.show_optional_fx);
+        assert!(!parsed.ui.show_note_view);
+        assert_eq!(parsed.ui.note_view_tuning, TuningPreset::Standard);
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl AmpApp {
         self.optional_tab = tab;
         if tab == OptionalTab::Tuner && !self.show_tuner {
             self.show_tuner = true;
-            self.state.set_tuner_enabled(true);
+            self.sync_dry_input_feed();
         }
     }
 
@@ -95,6 +95,12 @@ impl AmpApp {
                         // --- GUITAR RECORDER & METRONOME (Collapsible) ---
                         if self.show_recorder_panel {
                             self.render_recorder_panel(ui);
+                            ui.add_space(10.0);
+                        }
+
+                        // --- NOTE VIEW: played note / chord + fretboard (Collapsible) ---
+                        if self.show_note_view {
+                            self.render_note_view_panel(ui);
                             ui.add_space(10.0);
                         }
 
@@ -183,6 +189,25 @@ impl AmpApp {
                             if self.show_io_settings {
                                 self.refresh_device_lists();
                             }
+                        }
+
+                        // Note View toggle (played note / chord on a fretboard)
+                        let nv_label = if self.show_note_view {
+                            "Notes ▲"
+                        } else {
+                            "Notes ▼"
+                        };
+                        let nv_btn = if self.show_note_view {
+                            accent_button(nv_label, Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new(nv_label).size(12.0))
+                        };
+                        if ui
+                            .add(nv_btn)
+                            .on_hover_text("Show the note or chord you are playing on a fretboard")
+                            .clicked()
+                        {
+                            self.set_note_view_enabled(!self.show_note_view);
                         }
 
                         // Recorder & Metronome toggle
@@ -2071,7 +2096,7 @@ impl AmpApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if power_toggle(ui, &mut self.show_tuner, "ON", "OFF", Palette::LED_GREEN) {
-                        self.state.set_tuner_enabled(self.show_tuner);
+                        self.sync_dry_input_feed();
                         if !self.show_tuner {
                             self.tuner.clear();
                             self.tuner_reading = None;

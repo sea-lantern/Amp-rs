@@ -14,6 +14,7 @@ use crate::config::{
     APP_CONFIG_VERSION, AppConfig, AudioIoConfig, RecorderConfig, UiConfig, YoutubeConfig,
 };
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
+use crate::dsp::note_view::{FretPos, NoteViewAnalyzer, TuningPreset};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
     PedalStage, ProcessorConfig, build_cab_stage, build_nam_stage, build_pedal_stage,
@@ -207,6 +208,15 @@ pub struct AmpApp {
     pub(super) tuner_reading: Option<TunerReading>,
     last_tuner_detect: Instant,
     last_tuner_reading_time: Option<Instant>,
+
+    // Played-note / chord view (fretboard)
+    pub(super) show_note_view: bool,
+    pub(super) note_view_tuning: TuningPreset,
+    pub(super) note_view: NoteViewAnalyzer,
+    last_note_view_detect: Instant,
+    /// Positions the tab says should be played right now. Empty until a tab player
+    /// fills it; the fretboard draws these as rings and turns them green on a match.
+    pub(super) note_view_expected: Vec<FretPos>,
 
     // Phase 4 Preset state
     pub(super) active_preset_name: Option<String>,
@@ -437,6 +447,11 @@ impl AmpApp {
             tuner_reading: None,
             last_tuner_detect: now,
             last_tuner_reading_time: None,
+            show_note_view: launch.ui.show_note_view,
+            note_view_tuning: launch.ui.note_view_tuning,
+            note_view: NoteViewAnalyzer::new(),
+            last_note_view_detect: now,
+            note_view_expected: Vec::new(),
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
             pedals,
@@ -566,6 +581,8 @@ impl AmpApp {
                 show_optional_fx: self.show_optional_fx,
                 show_youtube_panel: self.show_youtube_panel,
                 show_recorder_panel: self.show_recorder_panel,
+                show_note_view: self.show_note_view,
+                note_view_tuning: self.note_view_tuning,
             },
             youtube: YoutubeConfig {
                 last_url: if self.youtube_url_input.trim().is_empty() {
@@ -647,9 +664,12 @@ impl AmpApp {
         self.show_pedal_library = !self.pedal_library.is_empty();
         self.show_tuner = false;
         self.show_optional_fx = false;
-        self.state.set_tuner_enabled(false);
+        self.show_note_view = false;
+        self.note_view_tuning = TuningPreset::default();
+        self.sync_dry_input_feed();
         self.tuner.clear();
         self.tuner_reading = None;
+        self.note_view.clear();
         self.startup_warnings.clear();
         self.preset_status = Some("Settings reset to defaults".to_string());
         self.save_app_config_now();
@@ -686,7 +706,7 @@ impl AmpApp {
         self.state.set_reverb_damping(self.reverb.damping);
         self.state.set_reverb_mix(self.reverb.mix);
 
-        self.state.set_tuner_enabled(self.show_tuner);
+        self.sync_dry_input_feed();
 
         self.state.set_metronome_enabled(self.metronome_enabled);
         self.state.set_metronome_bpm(self.metronome_bpm);
@@ -1361,8 +1381,16 @@ impl AmpApp {
         }
     }
 
-    fn update_tuner(&mut self) {
-        if !self.show_tuner {
+    /// Streams dry guitar input to the audio thread's tuner ring buffer whenever the
+    /// tuner or the note view needs it (both share the same lock-free feed).
+    pub(super) fn sync_dry_input_feed(&self) {
+        self.state
+            .set_tuner_enabled(self.show_tuner || self.show_note_view);
+    }
+
+    /// Drains dry input once and feeds the tuner and/or the note view.
+    fn update_dry_input_analysis(&mut self) {
+        if !self.show_tuner && !self.show_note_view {
             return;
         }
         let now = Instant::now();
@@ -1378,11 +1406,18 @@ impl AmpApp {
                 if n == 0 {
                     break;
                 }
-                self.tuner.push_samples(&self.tuner_scratch[..n]);
+                if self.show_tuner {
+                    self.tuner.push_samples(&self.tuner_scratch[..n]);
+                }
+                if self.show_note_view {
+                    self.note_view.push_samples(&self.tuner_scratch[..n]);
+                }
             }
         }
 
-        if now.duration_since(self.last_tuner_detect) >= Duration::from_millis(45) {
+        if self.show_tuner
+            && now.duration_since(self.last_tuner_detect) >= Duration::from_millis(45)
+        {
             self.last_tuner_detect = now;
             if let Some(reading) = self.tuner.detect(sr) {
                 self.tuner_reading = Some(reading);
@@ -1393,6 +1428,14 @@ impl AmpApp {
             {
                 self.tuner_reading = None;
             }
+        }
+
+        if self.show_note_view
+            && now.duration_since(self.last_note_view_detect) >= Duration::from_millis(45)
+        {
+            self.last_note_view_detect = now;
+            let strings = self.note_view_tuning.open_strings();
+            self.note_view.analyze(sr, &strings);
         }
     }
 
@@ -2045,7 +2088,7 @@ impl eframe::App for AmpApp {
 
         // 3. Update level meters, smoothed DSP CPU telemetry, and optional tuner.
         self.update_meters_and_telemetry();
-        self.update_tuner();
+        self.update_dry_input_analysis();
 
         // 3b. Track window size and perform debounced auto-save when settings change.
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
