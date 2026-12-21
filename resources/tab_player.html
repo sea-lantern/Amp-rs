@@ -35,6 +35,7 @@
     #tab-toolbar button:disabled { opacity: .45; cursor: default; }
     #tab-toolbar label { display: inline-flex; align-items: center; gap: 4px; }
     #tab-toolbar input[type=range] { width: 90px; }
+    #tab-toolbar select { background: #262c38; color: #f0f4f8; border: 1px solid #3a4252; border-radius: 5px; font-size: 12px; padding: 2px 4px; }
     #tab-toolbar .muted { color: #8b95a5; }
     #tab-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
     #alphaTab { padding: 0 6px; }
@@ -83,6 +84,9 @@
   <div id="tab-pane">
     <div id="tab-toolbar">
       <span class="name" id="tab-name">Tab</span>
+      <label id="tab-track-wrap" title="Which track to show and follow (cursor, fingering, Note View)" style="display:none">Track
+        <select id="tab-track"></select></label>
+      <button id="tab-solo" title="Hear only the selected track" style="display:none">Solo</button>
       <button id="tab-play" disabled title="Play / Pause (Space)">▶ Play</button>
       <button id="tab-stop" disabled title="Back to start">■</button>
       <label title="Playback speed">Speed
@@ -283,6 +287,7 @@
         });
         $("tab-pos").textContent = "Bar 1 / " + score.masterBars.length;
         lastNotesKey = "";
+        setupTracks(score);
         try {
           const first = score.tracks[0].staves[0].bars[0].voices[0].beats[0];
           showFingering(first.isRest ? nextNoteBeat(first) : first);
@@ -309,6 +314,47 @@
       });
       return api;
     }
+
+    // ---- Track selection (multi-track files) ------------------------------
+    let soloOn = false;
+    function selectedTrack() {
+      const i = Number($("tab-track").value || 0);
+      return api && api.score ? api.score.tracks[i] : null;
+    }
+    function setupTracks(score) {
+      const sel = $("tab-track");
+      const multi = score.tracks.length > 1;
+      $("tab-track-wrap").style.display = multi ? "" : "none";
+      $("tab-solo").style.display = multi ? "" : "none";
+      if (!multi) return;
+      const keep = sel.options.length === score.tracks.length ? sel.value : "0";
+      while (sel.firstChild) sel.removeChild(sel.firstChild);
+      score.tracks.forEach((t, i) => {
+        const o = document.createElement("option");
+        o.value = String(i);
+        o.textContent = t.name || ("Track " + (i + 1));
+        sel.appendChild(o);
+      });
+      sel.value = keep;
+      if (keep !== "0") showTrack();
+      applySolo();
+    }
+    function showTrack() {
+      const t = selectedTrack();
+      if (!t) return;
+      lastNotesKey = "";
+      api.renderTracks([t]);
+      applySolo();
+    }
+    function applySolo() {
+      if (!api || !api.score) return;
+      const t = selectedTrack();
+      api.changeTrackSolo(api.score.tracks, false);
+      if (soloOn && t) api.changeTrackSolo([t], true);
+      $("tab-solo").classList.toggle("on", soloOn);
+    }
+    $("tab-track").addEventListener("change", showTrack);
+    $("tab-solo").addEventListener("click", () => { soloOn = !soloOn; applySolo(); });
 
     function applyVolume() {
       if (!api || !api.score) return;
