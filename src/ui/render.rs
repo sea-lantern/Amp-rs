@@ -104,6 +104,12 @@ impl AmpApp {
                             ui.add_space(10.0);
                         }
 
+                        // --- TAB PLAYER (Collapsible; the tab itself plays in its own window) ---
+                        if self.show_tab_panel {
+                            self.render_tab_panel(ui);
+                            ui.add_space(10.0);
+                        }
+
                         // --- OPTIONAL FX & TOOLS (Collapsed by Default) ---
                         self.render_optional_fx_section(ui);
                     });
@@ -189,6 +195,29 @@ impl AmpApp {
                             if self.show_io_settings {
                                 self.refresh_device_lists();
                             }
+                        }
+
+                        // Tab Player toggle (separate window that plays a tab)
+                        let tab_label = if self.show_tab_panel {
+                            "Tab ▲"
+                        } else if self.tab_playing {
+                            "Tab ▶"
+                        } else {
+                            "Tab ▼"
+                        };
+                        let tab_btn = if self.show_tab_panel {
+                            accent_button(tab_label, Palette::BG_CONTROL_ACTIVE, Color32::WHITE)
+                        } else if self.tab_playing {
+                            accent_button(tab_label, Palette::ACCENT_AMBER_DIM, Color32::WHITE)
+                        } else {
+                            egui::Button::new(RichText::new(tab_label).size(12.0))
+                        };
+                        if ui
+                            .add(tab_btn)
+                            .on_hover_text("Tab Player: play a tab in its own window")
+                            .clicked()
+                        {
+                            self.show_tab_panel = !self.show_tab_panel;
                         }
 
                         // Note View toggle (played note / chord on a fretboard)

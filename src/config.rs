@@ -75,6 +75,9 @@ pub struct UiConfig {
     pub show_note_view: bool,
     /// Tuning used to map detected pitches onto the fretboard.
     pub note_view_tuning: TuningPreset,
+    /// Tab Player panel visibility and the last tab file opened.
+    pub show_tab_panel: bool,
+    pub last_tab_path: Option<PathBuf>,
 }
 
 /// Persisted Recorder, Playback & Metronome preferences.
@@ -304,6 +307,8 @@ mod tests {
         orig.ui.show_recorder_panel = true;
         orig.ui.show_note_view = true;
         orig.ui.note_view_tuning = TuningPreset::HalfStepDown;
+        orig.ui.show_tab_panel = true;
+        orig.ui.last_tab_path = Some(PathBuf::from("C:/tabs/Rubato.atex"));
         orig.recorder.bpm = 135.0;
         orig.recorder.time_signature = TimeSignature::THREE_FOUR;
         orig.recorder.count_in_bars = 2;

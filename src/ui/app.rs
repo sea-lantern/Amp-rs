@@ -14,7 +14,7 @@ use crate::config::{
     APP_CONFIG_VERSION, AppConfig, AudioIoConfig, RecorderConfig, UiConfig, YoutubeConfig,
 };
 use crate::dsp::effects::{DelayParams, EqParams, NoiseGateParams, ReverbParams};
-use crate::dsp::note_view::{FretPos, NoteViewAnalyzer, TuningPreset};
+use crate::dsp::note_view::{ExpectedNote, NoteViewAnalyzer, TuningPreset};
 use crate::dsp::processor::{
     CabIrSummary, CabStage, MAX_PEDAL_SLOTS, NamModelSummary, NamStage, PedalSlotParams,
     PedalStage, ProcessorConfig, build_cab_stage, build_nam_stage, build_pedal_stage,
@@ -214,9 +214,21 @@ pub struct AmpApp {
     pub(super) note_view_tuning: TuningPreset,
     pub(super) note_view: NoteViewAnalyzer,
     last_note_view_detect: Instant,
-    /// Positions the tab says should be played right now. Empty until a tab player
-    /// fills it; the fretboard draws these as rings and turns them green on a match.
-    pub(super) note_view_expected: Vec<FretPos>,
+    /// Notes the Tab Player is playing right now; the fretboard draws them as rings
+    /// and turns them green when the played pitch matches.
+    pub(super) note_view_expected: Vec<ExpectedNote>,
+
+    // Tab Player (separate WebView2 window)
+    pub(super) show_tab_panel: bool,
+    pub(super) tab_host: Option<crate::tab::TabWebViewHost>,
+    pub(super) tab_page_ready: bool,
+    pub(super) tab_pending: Option<crate::tab::TabCommand>,
+    pub(super) tab_window_open: bool,
+    pub(super) tab_path: Option<PathBuf>,
+    pub(super) tab_info: Option<super::tab_panel::LoadedTabInfo>,
+    pub(super) tab_playing: bool,
+    pub(super) tab_status: Option<String>,
+    pub(super) tab_error: Option<String>,
 
     // Phase 4 Preset state
     pub(super) active_preset_name: Option<String>,
@@ -452,6 +464,16 @@ impl AmpApp {
             note_view: NoteViewAnalyzer::new(),
             last_note_view_detect: now,
             note_view_expected: Vec::new(),
+            show_tab_panel: launch.ui.show_tab_panel,
+            tab_host: None,
+            tab_page_ready: false,
+            tab_pending: None,
+            tab_window_open: false,
+            tab_path: launch.ui.last_tab_path.clone(),
+            tab_info: None,
+            tab_playing: false,
+            tab_status: None,
+            tab_error: None,
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
             pedals,
@@ -583,6 +605,8 @@ impl AmpApp {
                 show_recorder_panel: self.show_recorder_panel,
                 show_note_view: self.show_note_view,
                 note_view_tuning: self.note_view_tuning,
+                show_tab_panel: self.show_tab_panel,
+                last_tab_path: self.tab_path.clone(),
             },
             youtube: YoutubeConfig {
                 last_url: if self.youtube_url_input.trim().is_empty() {
@@ -2083,6 +2107,9 @@ impl eframe::App for AmpApp {
         // 2b. Poll YouTube Practice Player WebView2 events & external session commands.
         self.poll_youtube_events();
 
+        // 2b'. Poll the Tab Player window (loaded tab info, notes being played).
+        self.poll_tab_events();
+
         // 2c. Poll Recording worker completions & metronome beat flashes.
         self.poll_recorder_events();
 
@@ -2107,7 +2134,7 @@ impl eframe::App for AmpApp {
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.youtube_state.window_open {
+        } else if self.youtube_state.window_open || self.tab_window_open {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.pending_config_save_since.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2120,6 +2147,9 @@ impl eframe::App for AmpApp {
         self.save_app_config_now();
         if let Some(ref mut yt) = self.youtube_host {
             yt.shutdown();
+        }
+        if let Some(ref mut tab) = self.tab_host {
+            tab.shutdown();
         }
         self.state.running.store(false, Ordering::Relaxed);
         self.stop_audio_engine();

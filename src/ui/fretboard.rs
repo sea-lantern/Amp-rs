@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::dsp::note_view::{
-    FretPos, MAX_FRET, PITCH_CLASS_NAMES, PlayedSound, fret_candidates, fret_midi,
+    ExpectedNote, MAX_FRET, PITCH_CLASS_NAMES, PlayedSound, fret_candidates,
 };
 use crate::ui::theme::Palette;
 
@@ -14,7 +14,7 @@ pub fn draw_fretboard(
     ui: &mut egui::Ui,
     open_strings: &[i32; 6],
     sound: &PlayedSound,
-    expected: &[FretPos],
+    expected: &[ExpectedNote],
 ) {
     let width = ui.available_width().max(320.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
@@ -100,11 +100,13 @@ pub fn draw_fretboard(
 
     // Expected (tab) positions: amber rings.
     let pitches = sound.pitches();
-    for pos in expected {
+    for note in expected {
+        let pos = note.pos;
         if pos.fret > MAX_FRET || !(1..=6).contains(&pos.string) {
             continue;
         }
-        let hit = pitches.contains(&fret_midi(*pos, open_strings));
+        // Compare sounding pitch, so a different tuning preset can't cause false misses.
+        let hit = pitches.contains(&note.midi);
         let center = Pos2::new(fret_x(pos.fret), string_y(pos.string));
         if hit {
             p.circle_filled(center, 9.0, Palette::LED_GREEN);
@@ -138,8 +140,8 @@ pub fn draw_fretboard(
     };
     for midi in pitches {
         for pos in fret_candidates(midi, open_strings, MAX_FRET) {
-            if expected.contains(&pos) {
-                continue; // already drawn as a green hit
+            if expected.iter().any(|e| e.pos == pos) {
+                continue; // already drawn as a tab ring / green hit
             }
             let center = Pos2::new(fret_x(pos.fret), string_y(pos.string));
             p.circle_filled(center, radius, fill);

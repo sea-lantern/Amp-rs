@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Amp-rs — Tab Player</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #0d0f14; color: #c8d0dc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #tab-pane { display: flex; flex-direction: column; width: 100vw; height: 100vh; }
+    #empty {
+      position: absolute; inset: 44px 0 0 0; display: flex; align-items: center;
+      justify-content: center; color: #8b95a5; font-size: 13px; text-align: center; padding: 24px;
+    }
+    #tab-scroll { background: #f6f4ef; }
+    #tab-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 12px;
+      padding: 6px 10px;
+      background: #171a22;
+      color: #c8d0dc;
+      font-size: 12px;
+    }
+    #tab-toolbar .name { font-weight: 600; color: #f0f4f8; margin-right: 6px; }
+    #tab-toolbar button {
+      background: #262c38; color: #f0f4f8; border: 1px solid #3a4252;
+      border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+    }
+    #tab-toolbar button.on { background: #1f5a3a; border-color: #38d67c; }
+    #tab-toolbar button:disabled { opacity: .45; cursor: default; }
+    #tab-toolbar label { display: inline-flex; align-items: center; gap: 4px; }
+    #tab-toolbar input[type=range] { width: 90px; }
+    #tab-toolbar .muted { color: #8b95a5; }
+    #tab-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; }
+    #alphaTab { padding: 0 6px; }
+    .at-cursor-bar { background: rgba(76, 194, 232, 0.12); }
+    .at-cursor-beat { background: rgba(236, 168, 62, 0.85); width: 3px; }
+    .at-selection div { background: rgba(76, 194, 232, 0.25); }
+    .at-highlight * { fill: #d0532c; stroke: #d0532c; }
+    #placeholder {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 24px;
+      text-align: center;
+      background: #0d0f14;
+    }
+    #placeholder.hidden {
+      display: none;
+    }
+    .title {
+      font-size: 16px;
+      font-weight: 600;
+      color: #f0f4f8;
+    }
+    .hint {
+      font-size: 13px;
+      color: #8b95a5;
+      max-width: 440px;
+      line-height: 1.5;
+    }
+    #fingering {
+      display: flex; gap: 18px; align-items: center;
+      padding: 6px 12px 8px; background: #12151c; border-bottom: 1px solid #2c3240;
+    }
+    #fingering .box { display: flex; flex-direction: column; gap: 2px; }
+    #fingering .cap { font-size: 11px; color: #8b95a5; letter-spacing: .04em; }
+    #fingering .cap b { color: #f0f4f8; font-weight: 600; margin-left: 6px; }
+    #fingering svg { display: block; }
+    #fingering .hint { color: #6f7889; font-size: 11px; max-width: 260px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div id="tab-pane">
+    <div id="tab-toolbar">
+      <span class="name" id="tab-name">Tab</span>
+      <button id="tab-play" disabled title="Play / Pause (Space)">▶ Play</button>
+      <button id="tab-stop" disabled title="Back to start">■</button>
+      <label title="Playback speed">Speed
+        <input type="range" id="tab-speed" min="25" max="150" step="5" value="100" />
+        <span id="tab-speed-val">100%</span></label>
+      <button id="tab-metro" title="Metronome click">Metronome</button>
+      <button id="tab-countin" title="One bar of clicks before playback">Count-in</button>
+      <button id="tab-loop" title="Loop the selected bars (drag across the tab to select)">Loop</button>
+      <label title="Volume of the tab playback">Tab sound
+        <input type="range" id="tab-vol" min="0" max="100" step="5" value="70" /></label>
+      <span class="muted" id="tab-pos"></span>
+      <span class="muted" id="tab-status"></span>
+    </div>
+    <div id="fingering">
+      <div class="box"><div class="cap">NOW<b id="fg-now-label"></b></div><svg id="fg-now" width="250" height="112"></svg></div>
+      <div class="box"><div class="cap">NEXT<b id="fg-next-label"></b></div><svg id="fg-next" width="250" height="112"></svg></div>
+      <div class="hint">Where to fret: ● fretted (number = fret), ○ open string, × muted. String 1 (high) on top, like the tab.</div>
+    </div>
+    <div id="tab-scroll"><div id="alphaTab"></div></div>
+  </div>
+  <div id="empty">Load a tab (.atex / Guitar Pro / MusicXML) from the Amp-rs main window: Tab ▼ → Load Tab…</div>
+  <script src="/alphatab/alphaTab.min.js"></script>
+  <script>
+  // ---------------------------------------------------------------------
+  // Tab player (alphaTab). Plays the tab on its own tempo with the built-in
+  // synthesizer; not synchronized to the video.
+  // ---------------------------------------------------------------------
+  (function () {
+    const $ = (id) => document.getElementById(id);
+    let api = null;
+    let ready = false;
+    let metronome = false;
+    let countIn = false;
+    let lastNotesKey = "";
+
+    function post(msg) {
+      try {
+        if (window.ipc && typeof window.ipc.postMessage === "function") {
+          window.ipc.postMessage(JSON.stringify(msg));
+        }
+      } catch (_) {}
+    }
+    function status(text) { $("tab-status").textContent = text || ""; }
+
+    function stringCount(beat) {
+      try { return beat.voice.bar.staff.tuning.length || 6; } catch (_) { return 6; }
+    }
+
+    // Notes of the beat being played -> Amp-rs fretboard (string 1 = highest).
+    // ---- Chord-box style fingering diagrams (Now / Next) --------------------
+    const SVGNS = "http://www.w3.org/2000/svg";
+    const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+    // All notes of a beat for display, guitarist numbering (1 = highest string).
+    function beatFingering(beat) {
+      if (!beat || beat.isRest || !beat.notes) return null;
+      const n = stringCount(beat);
+      const out = [];
+      for (const note of beat.notes) {
+        if (!Number.isFinite(note.string)) continue;
+        out.push({ s: n - note.string + 1, f: note.fret, dead: Boolean(note.isDead), m: note.realValue });
+      }
+      return { strings: n, notes: out };
+    }
+
+    // Next beat that actually has notes (skips rests, crosses bar lines).
+    function nextNoteBeat(beat) {
+      let b = beat ? beat.nextBeat : null;
+      for (let i = 0; b && i < 64; i++, b = b.nextBeat) {
+        if (!b.isRest && b.notes && b.notes.length) return b;
+      }
+      return null;
+    }
+
+    function el(name, attrs, parent, text) {
+      const e = document.createElementNS(SVGNS, name);
+      for (const k in attrs) e.setAttribute(k, attrs[k]);
+      if (text !== undefined) e.textContent = text;
+      parent.appendChild(e);
+      return e;
+    }
+
+    function drawFingering(svg, fg) {
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+      const W = Number(svg.getAttribute("width")), H = Number(svg.getAttribute("height"));
+      el("rect", { x: 0, y: 0, width: W, height: H, rx: 6, fill: "#1b1f29" }, svg);
+      const strings = fg ? fg.strings : 6;
+      const fretted = fg ? fg.notes.filter((x) => !x.dead && x.f > 0).map((x) => x.f) : [];
+      const minF = fretted.length ? Math.min(...fretted) : 1;
+      const maxF = fretted.length ? Math.max(...fretted) : 1;
+      const span = Math.max(5, Math.min(8, maxF - minF + 1));
+      const base = maxF <= 5 ? 1 : minF;           // first fret shown
+      const left = 34, right = W - 10, top = 12, bottom = H - 22;
+      const fw = (right - left) / span, sg = (bottom - top) / (strings - 1);
+      const y = (s) => top + (s - 1) * sg;
+      const x = (f) => left + (f - base + 0.5) * fw;
+      // nut or base-fret label
+      if (base === 1) {
+        el("rect", { x: left - 3, y: top - 2, width: 4, height: bottom - top + 4, fill: "#e8e2d0" }, svg);
+      } else {
+        el("text", { x: left + fw * 0.5, y: H - 6, "text-anchor": "middle", "font-size": 11, fill: "#eca83e" }, svg, base + "fr");
+      }
+      for (let i = 0; i <= span; i++) {
+        el("line", { x1: left + i * fw, y1: top, x2: left + i * fw, y2: bottom, stroke: "#59606e", "stroke-width": 1 }, svg);
+      }
+      for (let s = 1; s <= strings; s++) {
+        el("line", { x1: left, y1: y(s), x2: right, y2: y(s), stroke: "#c9c3b4", "stroke-width": 0.8 + (s - 1) * 0.3 }, svg);
+      }
+      if (!fg) return;
+      for (const nt of fg.notes) {
+        if (nt.s < 1 || nt.s > strings) continue;
+        if (nt.dead) {
+          el("text", { x: left - 18, y: y(nt.s) + 4, "text-anchor": "middle", "font-size": 13, fill: "#ee5252", "font-weight": 700 }, svg, "×");
+        } else if (nt.f === 0) {
+          el("circle", { cx: left - 18, cy: y(nt.s), r: 5.5, fill: "none", stroke: "#4cc2e8", "stroke-width": 2 }, svg);
+        } else if (nt.f >= base && nt.f < base + span) {
+          el("circle", { cx: x(nt.f), cy: y(nt.s), r: 8.5, fill: "#eca83e" }, svg);
+          el("text", { x: x(nt.f), y: y(nt.s) + 4, "text-anchor": "middle", "font-size": 11, "font-weight": 700, fill: "#1b1f29" }, svg, String(nt.f));
+        }
+      }
+    }
+
+    function fingeringLabel(fg) {
+      if (!fg) return "";
+      const names = fg.notes.filter((x) => !x.dead && Number.isFinite(x.m)).sort((a, b) => a.m - b.m)
+        .map((x) => NAMES[((x.m % 12) + 12) % 12] + (Math.floor(x.m / 12) - 1));
+      return names.join(" ");
+    }
+
+    function showFingering(beat) {
+      const now = beatFingering(beat);
+      const next = beatFingering(nextNoteBeat(beat));
+      drawFingering($("fg-now"), now);
+      drawFingering($("fg-next"), next);
+      $("fg-now-label").textContent = fingeringLabel(now);
+      $("fg-next-label").textContent = fingeringLabel(next);
+    }
+
+    function emitBeat(beat) {
+      showFingering(beat);
+      const notes = [];
+      if (beat && !beat.isRest && beat.notes) {
+        const n = stringCount(beat);
+        for (const note of beat.notes) {
+          // Dead (muted) notes have no pitch to match.
+          if (note.isDead) continue;
+          if (!Number.isFinite(note.fret) || !Number.isFinite(note.string)) continue;
+          notes.push({ s: n - note.string + 1, f: note.fret, m: note.realValue });
+        }
+      }
+      const key = JSON.stringify(notes);
+      if (key === lastNotesKey) return;
+      lastNotesKey = key;
+      post({ type: "tab_notes", notes: notes });
+      if (beat && beat.voice && beat.voice.bar) {
+        const total = api && api.score ? api.score.masterBars.length : 0;
+        $("tab-pos").textContent = "Bar " + (beat.voice.bar.index + 1) + (total ? " / " + total : "");
+      }
+    }
+
+    function ensureApi() {
+      if (api) return api;
+      if (typeof alphaTab === "undefined") {
+        status("alphaTab failed to load");
+        post({ type: "tab_error", message: "alphaTab script failed to load" });
+        return null;
+      }
+      api = new alphaTab.AlphaTabApi($("alphaTab"), {
+        core: {
+          // Everything runs on the page itself: WebView2 does not route worker /
+          // worklet requests through the app's custom protocol, so no workers.
+          useWorkers: false,
+          fontDirectory: new URL("/alphatab/font/", location.href).href,
+          scriptFile: new URL("/alphatab/alphaTab.min.js", location.href).href,
+          engine: "svg"
+        },
+        display: { staveProfile: "Tab", scale: 1.0 },
+        notation: { rhythmMode: "ShowWithBars" },
+        player: {
+          playerMode: "EnabledSynthesizer",
+          outputMode: "WebAudioScriptProcessor",
+          soundFont: new URL("/alphatab/soundfont/sonivox.sf3", location.href).href,
+          scrollElement: $("tab-scroll"),
+          enableCursor: true,
+          enableAnimatedBeatCursor: true,
+          enableUserInteraction: true
+        }
+      });
+      api.metronomeVolume = 0;
+      api.countInVolume = 0;
+      api.scoreLoaded.on((score) => {
+        const staff = score.tracks[0] && score.tracks[0].staves[0];
+        post({
+          type: "tab_loaded",
+          title: score.title || "",
+          bars: score.masterBars.length,
+          tuning: staff ? staff.tuning.slice() : []
+        });
+        $("tab-pos").textContent = "Bar 1 / " + score.masterBars.length;
+        lastNotesKey = "";
+        try {
+          const first = score.tracks[0].staves[0].bars[0].voices[0].beats[0];
+          showFingering(first.isRest ? nextNoteBeat(first) : first);
+        } catch (_) { showFingering(null); }
+        applyVolume();
+      });
+      api.soundFontLoaded.on(() => status(""));
+      api.playerReady.on(() => {
+        ready = true;
+        $("tab-play").disabled = false;
+        $("tab-stop").disabled = false;
+        status("");
+      });
+      api.playerStateChanged.on((e) => {
+        const playing = e.state === 1;
+        $("tab-play").textContent = playing ? "❚❚ Pause" : "▶ Play";
+        post({ type: "tab_state", playing: playing, stopped: Boolean(e.stopped) });
+      });
+      api.playedBeatChanged.on(emitBeat);
+      api.error.on((e) => {
+        const msg = (e && (e.message || e.toString())) || "unknown error";
+        status("Error: " + msg);
+        post({ type: "tab_error", message: String(msg) });
+      });
+      return api;
+    }
+
+    function applyVolume() {
+      if (!api || !api.score) return;
+      const v = Number($("tab-vol").value) / 100;
+      api.changeTrackVolume(api.score.tracks, v);
+    }
+
+    $("tab-play").addEventListener("click", () => api && api.playPause());
+    $("tab-stop").addEventListener("click", () => { if (api) { api.stop(); lastNotesKey = ""; } });
+    $("tab-speed").addEventListener("input", () => {
+      const v = Number($("tab-speed").value);
+      $("tab-speed-val").textContent = v + "%";
+      if (api) api.playbackSpeed = v / 100;
+    });
+    $("tab-vol").addEventListener("input", applyVolume);
+    $("tab-metro").addEventListener("click", () => {
+      metronome = !metronome;
+      $("tab-metro").classList.toggle("on", metronome);
+      if (api) api.metronomeVolume = metronome ? 1 : 0;
+    });
+    $("tab-countin").addEventListener("click", () => {
+      countIn = !countIn;
+      $("tab-countin").classList.toggle("on", countIn);
+      if (api) api.countInVolume = countIn ? 1 : 0;
+    });
+    $("tab-loop").addEventListener("click", () => {
+      if (!api) return;
+      api.isLooping = !api.isLooping;
+      $("tab-loop").classList.toggle("on", api.isLooping);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && api && ready && document.body.classList.contains("has-tab")) {
+        e.preventDefault();
+        api.playPause();
+      }
+    });
+
+    function base64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    window.ampTab = {
+      // kind: "tex" (alphaTex text) or "binary" (Guitar Pro / MusicXML bytes), data is base64.
+      load: function (kind, base64, name) {
+        document.body.classList.add("has-tab");
+        $("empty").style.display = "none";
+        $("tab-name").textContent = name || "Tab";
+        const a = ensureApi();
+        if (!a) return;
+        status("Loading…");
+        try {
+          const bytes = base64ToBytes(base64);
+          if (kind === "tex") {
+            a.tex(new TextDecoder("utf-8").decode(bytes));
+          } else {
+            a.load(bytes);
+          }
+        } catch (e) {
+          status("Error: " + e);
+          post({ type: "tab_error", message: String(e) });
+        }
+      },
+      clear: function () {
+        if (api) { api.stop(); }
+        document.body.classList.remove("has-tab");
+        $("empty").style.display = "";
+        lastNotesKey = "";
+        post({ type: "tab_notes", notes: [] });
+      },
+      playPause: function () { if (api && ready) api.playPause(); },
+      stop: function () { if (api) api.stop(); }
+    };
+    drawFingering($("fg-now"), null);
+    drawFingering($("fg-next"), null);
+    post({ type: "page_ready" });
+  })();
+  </script>
+</body>
+</html>

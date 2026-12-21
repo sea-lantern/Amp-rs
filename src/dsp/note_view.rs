@@ -95,6 +95,13 @@ pub struct FretPos {
     pub fret: u8,
 }
 
+/// A note the tab says to play now: where to fret it and the pitch it sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedNote {
+    pub pos: FretPos,
+    pub midi: i32,
+}
+
 /// Every position (fret 0..=`max_fret`) that sounds exactly `midi` in the given tuning.
 pub fn fret_candidates(midi: i32, open_strings: &[i32; 6], max_fret: u8) -> Vec<FretPos> {
     open_strings
@@ -111,6 +118,7 @@ pub fn fret_candidates(midi: i32, open_strings: &[i32; 6], max_fret: u8) -> Vec<
 }
 
 /// MIDI note of a fretboard position.
+#[cfg(test)]
 pub fn fret_midi(pos: FretPos, open_strings: &[i32; 6]) -> i32 {
     open_strings[(pos.string.clamp(1, 6) - 1) as usize] + pos.fret as i32
 }

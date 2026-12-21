@@ -36,7 +36,11 @@ pub const THIRD_PARTY_NOTICES: &str = "\
 - rfd: MIT
 - ringbuf: MIT OR Apache-2.0
 - serde / serde_json: MIT OR Apache-2.0
-- anyhow / atomic_float / tracing / tracing-subscriber: MIT OR Apache-2.0";
+- anyhow / atomic_float / tracing / tracing-subscriber: MIT OR Apache-2.0
+- rustfft: MIT OR Apache-2.0
+- alphaTab 1.9.0 (bundled, Tab Player): MPL-2.0, (c) Daniel Kuschny and Contributors
+- Bravura music font (bundled): SIL Open Font License 1.1, (c) Steinberg Media Technologies GmbH
+- Sonivox soundfont (bundled): Apache-2.0, (c) 2004-2006 Sonic Network Inc.";
 
 /// Formats the short version banner printed by `--version` / `-V`.
 pub fn format_cli_version() -> String {
