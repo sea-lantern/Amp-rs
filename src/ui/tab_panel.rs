@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, RichText};
 use tracing::error;
 
 use crate::config::TunerView;
-use crate::dsp::note_detector::TuningPreset;
+use crate::dsp::note_detector::{MAX_CAPO, TuningPreset};
 use crate::dsp::tuner::NOTE_NAMES;
 use crate::tab::{DEMO_TAB, TabCommand, TabEvent, TabInfo, TabNote, TabWebViewHost};
 use crate::ui::app::{AmpApp, OptionalTab};
@@ -185,11 +185,13 @@ impl AmpApp {
             return;
         };
         for event in host.drain_events() {
-            // Keep the tuner's fretboard in the tab's tuning, so both show the same positions.
+            // Keep the tuner's fretboard in the tab's tuning and capo, so both show the same
+            // positions.
             if let TabEvent::Loaded(info) = &event
                 && let Some(preset) = preset_for_tuning(&info.tuning)
             {
                 self.tuner_tuning = preset;
+                self.tuner_capo = info.capo.min(MAX_CAPO);
             }
             self.tab.handle_event(event);
         }
@@ -290,11 +292,17 @@ impl AmpApp {
                     } else {
                         format!("{}  ({name})", info.title.trim())
                     },
-                    format!(
-                        "{} bars  ·  Tuning {}",
-                        info.bars,
-                        tuning_label(&info.tuning)
-                    ),
+                    {
+                        let mut details = format!(
+                            "{} bars  ·  Tuning {}",
+                            info.bars,
+                            tuning_label(&info.tuning)
+                        );
+                        if info.capo > 0 {
+                            details.push_str(&format!("  ·  Capo {}", info.capo));
+                        }
+                        details
+                    },
                 ),
                 (Some(name), None) => (name.clone(), String::new()),
                 (None, _) => (String::new(), "No tab loaded".to_string()),
@@ -344,6 +352,7 @@ mod tests {
                 title: String::new(),
                 bars: 1,
                 tuning,
+                capo: 0,
             }));
             assert_eq!(panel.fretboard_notes(), expected);
         }

@@ -50,6 +50,8 @@ pub struct TabInfo {
     pub bars: usize,
     /// Open strings of the selected track as MIDI notes, highest string first.
     pub tuning: Vec<i32>,
+    /// Capo fret of the selected track (0 = none); not included in `tuning`.
+    pub capo: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,11 +344,14 @@ mod tests {
     fn page_messages_become_events() {
         assert_eq!(parse(r#"{"type":"page_ready"}"#), TabEvent::PageReady);
         assert_eq!(
-            parse(r#"{"type":"tab_loaded","title":"T","bars":8,"tuning":[64,59,55,50,45,40]}"#),
+            parse(
+                r#"{"type":"tab_loaded","title":"T","bars":8,"tuning":[64,59,55,50,45,40],"capo":2}"#
+            ),
             TabEvent::Loaded(TabInfo {
                 title: "T".to_string(),
                 bars: 8,
                 tuning: vec![64, 59, 55, 50, 45, 40],
+                capo: 2,
             })
         );
         assert_eq!(
