@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [feat/tuner-fretboard-view, feat/atex-tab-player]
+        ref: [feat/tuner-chords-capo, feature/tab-capo]
     name: ${{ matrix.ref }}
     runs-on: windows-latest
     defaults:
@@ -34,14 +34,14 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Real Tab Player window
-        if: matrix.ref == 'feat/atex-tab-player'
+        if: matrix.ref == 'feature/tab-capo'
         timeout-minutes: 5
         run: cargo test --locked tab_window -- --ignored --nocapture
       - name: Release build
-        if: matrix.ref == 'feat/atex-tab-player'
+        if: matrix.ref == 'feature/tab-capo'
         run: cargo build --release --locked
       - name: Publish exe
-        if: matrix.ref == 'feat/atex-tab-player'
+        if: matrix.ref == 'feature/tab-capo'
         run: |
           $sha = git rev-parse --short HEAD
           New-Item -ItemType Directory -Force -Path out | Out-Null
