@@ -3,14 +3,15 @@ on:
   push:
     branches: [ci-check]
 permissions:
-  contents: write
+  contents: read
 jobs:
-  check:
+  windows:
     strategy:
       fail-fast: false
       matrix:
-        ref: [feat/tuner-chords-capo, feature/tab-capo]
-    name: ${{ matrix.ref }}
+        ref: [ci-repro]
+        test: [youtube_then_tab, tab_then_youtube]
+    name: ${{ matrix.ref }} ${{ matrix.test }}
     runs-on: windows-latest
     defaults:
       run:
@@ -20,9 +21,9 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: both-windows
       - name: Configure Windows ASIO / bindgen environment
         run: |
           $llvmBin = 'C:\Program Files\LLVM\bin'
@@ -30,26 +31,7 @@ jobs:
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CXXFLAGS=-I$asioSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "BINDGEN_EXTRA_CLANG_ARGS=-I$asioSdk -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --locked
-      - name: Real Tab Player window
-        if: matrix.ref == 'feature/tab-capo'
+      - run: cargo test --locked --no-run
+      - name: Both windows
         timeout-minutes: 5
-        run: cargo test --locked tab_window -- --ignored --nocapture
-      - name: Release build
-        if: matrix.ref == 'feature/tab-capo'
-        run: cargo build --release --locked
-      - name: Publish exe
-        if: matrix.ref == 'feature/tab-capo'
-        run: |
-          $sha = git rev-parse --short HEAD
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item target/release/amp-rs.exe out/amp-rs.exe
-          Set-Location out
-          git init -q -b note-view-build
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add amp-rs.exe
-          git commit -q -m "Test build from $sha"
-          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" note-view-build
+        run: cargo test --locked ${{ matrix.test }} -- --ignored --nocapture
