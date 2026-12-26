@@ -80,13 +80,13 @@ mod tests {
     #[ignore = "opens windows"]
     fn youtube_then_tab() {
         let youtube = YoutubeWebViewHost::spawn().unwrap();
-        use_both(youtube, TabWebViewHost::spawn().unwrap());
+        use_both(youtube, TabWebViewHost::spawn(Default::default()).unwrap());
     }
 
     #[test]
     #[ignore = "opens windows"]
     fn tab_then_youtube() {
-        let tab = TabWebViewHost::spawn().unwrap();
+        let tab = TabWebViewHost::spawn(Default::default()).unwrap();
         use_both(YoutubeWebViewHost::spawn().unwrap(), tab);
     }
 }

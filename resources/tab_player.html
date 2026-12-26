@@ -86,6 +86,8 @@
     let loaded = false;
     let failed = false;
     let lastNotes = "[]";
+    // Playing the guitars through the amp and effects of Amp-rs; see "Rig" below.
+    const rig = { on: false, song: 0, stems: null, media: null, note: "" };
 
     function post(msg) {
       if (window.ipc) window.ipc.postMessage(JSON.stringify(msg));
@@ -99,6 +101,7 @@
 
     function unload() {
       loaded = false;
+      dropRig();
       if (api) api.stop();
       updateTransport();
       postNotes([]);
@@ -127,7 +130,7 @@
       const usable = loaded && playerReady;
       $("play").disabled = !usable;
       $("stop").disabled = !usable;
-      $("status").textContent = loaded && !playerReady ? "Loading sounds…" : "";
+      $("status").textContent = !loaded ? "" : !playerReady ? "Loading sounds…" : rig.note;
     }
 
     // ---- Notes of a beat --------------------------------------------------
@@ -250,6 +253,7 @@
     function showSelectedTrack() {
       api.renderTracks([selectedTrack()]);
       applySolo();
+      if ($("solo").classList.contains("on")) updateRigMedia();
       showStart();
       postLoaded();
     }
@@ -276,6 +280,364 @@
 
     function applyVolume() {
       api.changeTrackVolume(api.score.tracks, Number($("volume").value) / 100);
+      if (rig.media) rig.media.volume.gain.value = Number($("volume").value) / 100;
+    }
+
+    function applyMetronome() {
+      const volume = $("metronome").classList.contains("on") ? 1 : 0;
+      if (api) api.metronomeVolume = volume;
+      if (rig.media) rig.media.clicks.gain.value = volume;
+    }
+
+    // alphaTab counts in with its synthesizer, which is silent while a medium plays; the
+    // page does it then.
+    function applyCountIn() {
+      if (api) api.countInVolume = $("count-in").classList.contains("on") && !rig.media ? 1 : 0;
+    }
+
+    // ---- Rig --------------------------------------------------------------
+    // With the rig on, each guitar is synthesized as a clean electric guitar and sent to
+    // Amp-rs, which runs it through the amp and effects. The result plays as external media
+    // with alphaTab following it; until it is ready, the synthesizer plays.
+    const RIG_RATE = 48000;
+    const CLEAN_GUITAR = 27;  // General MIDI program (from 0)
+    const EXPORT_CHUNK_MS = 500;
+    const SEND_SAMPLES = 10 * RIG_RATE;
+
+    function rigNote(text) {
+      rig.note = text;
+      updateTransport();
+    }
+
+    function rigProblem(text) {
+      rigNote(text);
+      post({ type: "tab_rig", error: text });
+    }
+
+    function isGuitar(track) {
+      const tuning = track.staves[0].tuning;
+      const program = track.playbackInfo.program;
+      const isBass = (program >= 32 && program < 40) || (tuning.length < 6 && Math.min(...tuning) < 35);
+      return !track.staves[0].isPercussion && tuning.length > 1 && !isBass;
+    }
+
+    let soundFont = null;
+    async function loadSoundFont() {
+      if (!soundFont) {
+        const response = await fetch("/alphatab/soundfont/sonivox.sf3");
+        soundFont = new Uint8Array(await response.arrayBuffer());
+      }
+      return soundFont;
+    }
+
+    // Synthesizes the given tracks (none: the metronome) ahead of time. `onChunk` gets
+    // interleaved stereo. Resolves to false if `isCurrent` turned false.
+    async function synthesize(tracks, asCleanGuitar, isCurrent, onChunk) {
+      const options = new alphaTab.synth.AudioExportOptions();
+      options.soundFonts = [await loadSoundFont()];
+      if (!isCurrent()) return false;
+      options.sampleRate = RIG_RATE;
+      options.metronomeVolume = tracks.length ? 0 : 1;
+      options.trackVolume = new Map(api.score.tracks.map((t) => [t.index, tracks.includes(t) ? 1 : 0]));
+      const programs = api.score.tracks.map((t) => t.playbackInfo.program);
+      let pending;
+      try {
+        if (asCleanGuitar) for (const t of tracks) t.playbackInfo.program = CLEAN_GUITAR;
+        pending = api.exportAudio(options);  // reads the score before it first waits
+      } finally {
+        api.score.tracks.forEach((t, i) => { t.playbackInfo.program = programs[i]; });
+      }
+      const exporter = await pending;
+      try {
+        while (isCurrent()) {
+          const chunk = await exporter.render(EXPORT_CHUNK_MS);
+          if (!chunk) return true;
+          await onChunk(chunk.samples);
+          await new Promise((resolve) => setTimeout(resolve));  // keep the page responsive
+        }
+        return false;
+      } finally {
+        exporter.destroy();
+      }
+    }
+
+    function toMono(stereo) {
+      const mono = new Float32Array(stereo.length / 2);
+      for (let i = 0; i < mono.length; i++) mono[i] = (stereo[2 * i] + stereo[2 * i + 1]) / 2;
+      return mono;
+    }
+
+    function concat(chunks) {
+      const all = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of chunks) { all.set(c, at); at += c.length; }
+      return all;
+    }
+
+    async function request(path, options) {
+      const response = await fetch(path, options);
+      if (!response.ok) throw new Error(path + ": " + response.status);
+      return response;
+    }
+
+    // Synthesizes everything the rig needs from this tab.
+    async function prepareRig() {
+      const song = ++rig.song;
+      const isCurrent = () => rig.on && loaded && rig.song === song;
+      const stems = rig.stems = { guitars: new Map(), others: new Map(), clicks: null };
+      const guitars = api.score.tracks.filter(isGuitar);
+      if (!guitars.length) return rigProblem("This tab has no guitar track to play through your rig.");
+      rigNote("Preparing your guitar sound…");
+      try {
+        for (const track of guitars) {
+          let chunks = [], size = 0;
+          const send = async () => {
+            if (size) await request("/rig/clean/" + song + "/" + track.index, { method: "POST", body: concat(chunks) });
+            chunks = []; size = 0;
+          };
+          const done = await synthesize([track], true, isCurrent, async (samples) => {
+            chunks.push(toMono(samples));
+            size += samples.length / 2;
+            if (size >= SEND_SAMPLES) await send();
+          });
+          if (!done) return;
+          await send();
+        }
+        if (!isCurrent()) return;
+        post({ type: "tab_stems", song: song });
+        // Meanwhile, the rest. Tracks that can be soloed are kept apart.
+        const fretted = frettedTracks(api.score);
+        const groups = fretted.filter((t) => !isGuitar(t)).map((t) => [t]);
+        const unfretted = api.score.tracks.filter((t) => !fretted.includes(t));
+        if (unfretted.length) groups.push(unfretted);
+        for (const tracks of [...groups, []]) {
+          const chunks = [];
+          const done = await synthesize(tracks, false, isCurrent, async (samples) => {
+            chunks.push(tracks.length ? samples : toMono(samples));
+          });
+          if (!done) return;
+          if (tracks.length) stems.others.set(tracks[0].index, concat(chunks));
+          else stems.clicks = concat(chunks);
+        }
+        await updateRigMedia();
+      } catch (e) {
+        if (isCurrent()) rigProblem("Could not use your rig: " + (e.message || e));
+      }
+    }
+
+    // Three channels: the tracks in stereo, and the metronome.
+    function mixToWav(tracks, clicks) {
+      const CHANNELS = 3, HEADER = 44;
+      const frames = Math.max(clicks.length, ...tracks.map((t) => t.samples.length / t.channels));
+      const mix = new Float32Array(frames * 2);
+      for (const { samples, channels, scale } of tracks) {
+        for (let i = 0, n = samples.length / channels; i < n; i++) {
+          mix[2 * i] += samples[channels * i] * scale;
+          mix[2 * i + 1] += samples[channels * i + channels - 1] * scale;
+        }
+      }
+      let peak = 0;
+      for (let i = 0; i < mix.length; i++) peak = Math.max(peak, Math.abs(mix[i]));
+      const gain = 32767 / Math.max(1, peak);
+      const wav = new ArrayBuffer(HEADER + frames * CHANNELS * 2);
+      const view = new DataView(wav);
+      const text = (at, value) => [...value].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+      text(0, "RIFF"); view.setUint32(4, wav.byteLength - 8, true);
+      text(8, "WAVEfmt "); view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); view.setUint16(22, CHANNELS, true);
+      view.setUint32(24, RIG_RATE, true); view.setUint32(28, RIG_RATE * CHANNELS * 2, true);
+      view.setUint16(32, CHANNELS * 2, true); view.setUint16(34, 16, true);
+      text(36, "data"); view.setUint32(40, wav.byteLength - HEADER, true);
+      const pcm = new Int16Array(wav, HEADER);
+      for (let i = 0; i < frames; i++) {
+        pcm[3 * i] = mix[2 * i] * gain;
+        pcm[3 * i + 1] = mix[2 * i + 1] * gain;
+        pcm[3 * i + 2] = Math.max(-1, Math.min(1, clicks[i] || 0)) * 32767;
+      }
+      return new Blob([wav], { type: "audio/wav" });
+    }
+
+    let audioContext = null;
+    async function openMedia(blob) {
+      audioContext = audioContext || new AudioContext({ latencyHint: "interactive" });
+      const element = new Audio();
+      const url = URL.createObjectURL(blob);
+      await new Promise((resolve, reject) => {
+        element.oncanplaythrough = resolve;
+        element.onerror = () => reject(new Error("the sound could not be loaded"));
+        element.src = url;
+      });
+      const source = audioContext.createMediaElementSource(element);
+      const channels = audioContext.createChannelSplitter(3);
+      const stereo = audioContext.createChannelMerger(2);
+      const volume = audioContext.createGain(), clicks = audioContext.createGain();
+      source.connect(channels);
+      channels.connect(stereo, 0, 0);
+      channels.connect(stereo, 1, 1);
+      channels.connect(clicks, 2);
+      stereo.connect(volume).connect(audioContext.destination);
+      clicks.connect(audioContext.destination);
+      return { element, url, volume, clicks };
+    }
+
+    function closeMedia(media) {
+      media.element.pause();
+      media.volume.disconnect();
+      media.clicks.disconnect();
+      media.element.removeAttribute("src");
+      URL.revokeObjectURL(media.url);
+    }
+
+    // Plays the current guitars, other tracks and solo selection, if all are ready.
+    let mediaRequest = 0;
+    async function updateRigMedia() {
+      const { stems } = rig;
+      if (!rig.on || !loaded || !stems || !stems.clicks || !stems.guitars.size) return;
+      const ticket = ++mediaRequest;
+      const solo = $("solo").classList.contains("on") ? Number($("track").value) : null;
+      const tracks = [];
+      stems.guitars.forEach((samples, index) => {
+        if (solo === null || solo === index) tracks.push({ samples, channels: 1, scale: 1 / 32768 });
+      });
+      stems.others.forEach((samples, index) => {
+        if (solo === null || solo === index) tracks.push({ samples, channels: 2, scale: 1 });
+      });
+      const media = await openMedia(mixToWav(tracks, stems.clicks));
+      if (ticket !== mediaRequest || rig.stems !== stems || !rig.on) return closeMedia(media);
+      useMedia(media);
+      rigNote("");
+      post({ type: "tab_rig", error: null });
+    }
+
+    // While a medium plays, alphaTab counts time as it passes, so that at half speed a song
+    // lasts twice as long. The medium's own position is in song time.
+    function mediaHandler(media) {
+      const { element } = media;
+      return {
+        get backingTrackDuration() { return (element.duration * 1000) / api.playbackSpeed; },
+        get playbackRate() { return element.playbackRate; },
+        set playbackRate(value) { element.playbackRate = value; },
+        get masterVolume() { return 1; },
+        set masterVolume(_) {},
+        seekTo: (ms) => { element.currentTime = (ms * api.playbackSpeed) / 1000; },
+        play: () => { audioContext.resume(); element.play(); },
+        pause: () => element.pause()
+      };
+    }
+
+    function useMedia(media) {
+      const old = rig.media;
+      const wasPlaying = isPlaying();
+      const position = api.tickPosition;
+      rig.media = media;
+      applyVolume();
+      applyMetronome();
+      applyCountIn();
+      if (!old) {
+        api.pause();
+        switchPlayer(alphaTab.PlayerMode.EnabledExternalMedia, position, wasPlaying);
+      }
+      media.element.playbackRate = api.playbackSpeed;
+      if (old) media.element.currentTime = old.element.currentTime;
+      const report = () => api.player.output.updatePosition((media.element.currentTime * 1000) / api.playbackSpeed);
+      media.element.onended = report;
+      media.timer = setInterval(() => { if (!media.element.paused) report(); }, 25);
+      api.player.output.handler = mediaHandler(media);
+      if (old) {
+        if (wasPlaying) media.element.play();
+        clearInterval(old.timer);
+        closeMedia(old);
+      }
+      resumePlayer();
+    }
+
+    // Continues at the same position once the other player is ready.
+    let resume = null;
+    function switchPlayer(mode, position, play) {
+      resume = loaded ? { position, play } : null;
+      api.settings.player.playerMode = mode;
+      playerReady = false;
+      updateTransport();
+      api.updateSettings();
+    }
+
+    function resumePlayer() {
+      if (!resume || !playerReady || (rig.media && !api.player.output.handler)) return;
+      const { position, play } = resume;
+      resume = null;
+      api.tickPosition = position;
+      if (play) api.play();
+    }
+
+    // Back to the synthesizer.
+    function dropRig() {
+      stopCountIn();
+      ++rig.song;
+      ++mediaRequest;
+      rig.stems = null;
+      rig.note = "";
+      const media = rig.media;
+      if (!media) return updateTransport();
+      const wasPlaying = isPlaying();
+      const position = api.tickPosition;
+      api.pause();
+      rig.media = null;
+      clearInterval(media.timer);
+      api.player.output.handler = undefined;
+      closeMedia(media);
+      switchPlayer(alphaTab.PlayerMode.EnabledSynthesizer, position, wasPlaying);
+      applyMetronome();
+      applyCountIn();
+    }
+
+    // ---- Transport --------------------------------------------------------
+    function isPlaying() {
+      return api.playerState === alphaTab.synth.PlayerState.Playing;
+    }
+
+    let countIn = null;
+    function startCountIn() {
+      const bar = api.score.masterBars.findLast((b) => b.start <= api.tickPosition) || api.score.masterBars[0];
+      const beat = (60 / currentTempo(bar)) * (4 / bar.timeSignatureDenominator) / api.playbackSpeed;
+      const start = audioContext.currentTime + 0.05;
+      audioContext.resume();
+      const output = audioContext.createGain();
+      output.connect(audioContext.destination);
+      for (let i = 0; i < bar.timeSignatureNumerator; i++) {
+        const click = audioContext.createOscillator(), envelope = audioContext.createGain();
+        click.frequency.value = i ? 1000 : 1500;
+        envelope.gain.setValueAtTime(0.4, start + i * beat);
+        envelope.gain.exponentialRampToValueAtTime(0.001, start + i * beat + 0.05);
+        click.connect(envelope).connect(output);
+        click.start(start + i * beat);
+        click.stop(start + i * beat + 0.06);
+      }
+      const timer = setTimeout(() => { stopCountIn(); api.play(); }, (bar.timeSignatureNumerator * beat + 0.05) * 1000);
+      countIn = { timer, output };
+      $("play").textContent = "❚❚ Pause";
+    }
+
+    function stopCountIn() {
+      if (!countIn) return;
+      clearTimeout(countIn.timer);
+      countIn.output.disconnect();
+      countIn = null;
+      $("play").textContent = "▶ Play";
+    }
+
+    function currentTempo(bar) {
+      let tempo = api.score.tempo;
+      for (const b of api.score.masterBars) {
+        if (b.index > bar.index) break;
+        for (const automation of b.tempoAutomations) tempo = automation.value;
+      }
+      return tempo;
+    }
+
+    function playPause() {
+      if (countIn) return stopCountIn();
+      if (rig.media && !isPlaying() && $("count-in").classList.contains("on")) return startCountIn();
+      api.playPause();
     }
 
     function postLoaded() {
@@ -319,16 +681,21 @@
         fillTracks(score);
         updateTransport();
         // alphaTab shows the first track by itself.
-        if (fretted[0].index !== 0) return showSelectedTrack();
-        applySolo();
-        showStart();
-        postLoaded();
+        if (fretted[0].index !== 0) {
+          showSelectedTrack();
+        } else {
+          applySolo();
+          showStart();
+          postLoaded();
+        }
+        if (rig.on) prepareRig();
       });
       api.playerReady.on(() => {
         playerReady = true;
         updateTransport();
         // Every song starts with the synthesizer's channels at full volume.
-        if (loaded) applyVolume();
+        if (loaded) { applyVolume(); applySolo(); }
+        if (loaded) resumePlayer();
       });
       api.playerStateChanged.on((e) => {
         const playing = e.state === alphaTab.synth.PlayerState.Playing;
@@ -347,11 +714,14 @@
         handler($(id));
       });
     }
-    onClick("play", () => api.playPause());
-    onClick("stop", () => api.stop());
-    onClick("solo", (button) => { button.classList.toggle("on"); if (loaded) applySolo(); });
-    onClick("metronome", (button) => { if (api) api.metronomeVolume = button.classList.toggle("on") ? 1 : 0; });
-    onClick("count-in", (button) => { if (api) api.countInVolume = button.classList.toggle("on") ? 1 : 0; });
+    onClick("play", playPause);
+    onClick("stop", () => { stopCountIn(); api.stop(); });
+    onClick("solo", (button) => {
+      button.classList.toggle("on");
+      if (loaded) { applySolo(); updateRigMedia(); }
+    });
+    onClick("metronome", (button) => { button.classList.toggle("on"); applyMetronome(); });
+    onClick("count-in", (button) => { button.classList.toggle("on"); applyCountIn(); });
     onClick("loop", (button) => { if (api) api.isLooping = button.classList.toggle("on"); });
     $("track").addEventListener("change", () => {
       $("track").blur();
@@ -367,7 +737,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.code !== "Space" || e.target === $("track") || $("play").disabled) return;
       e.preventDefault();
-      api.playPause();
+      playPause();
     });
 
     // ---- Called by Amp-rs -------------------------------------------------
@@ -384,7 +754,37 @@
         unload();
         showMessage(EMPTY_MESSAGE);
       },
-      stop: function () { if (api) api.stop(); }
+      stop: function () { stopCountIn(); if (api) api.stop(); },
+      setRig: function (on) {
+        if (rig.on === on) return;
+        rig.on = on;
+        if (!on) dropRig();
+        else if (loaded) prepareRig();
+      },
+      // The guitars have been played through the rig, for the first time or anew.
+      rigReady: async function (song, version) {
+        const { stems } = rig;
+        if (rig.song !== song || !stems) return;
+        try {
+          const guitars = new Map();
+          for (const track of api.score.tracks.filter(isGuitar)) {
+            const response = await request("/rig/played/" + version + "/" + track.index);
+            guitars.set(track.index, new Int16Array(await response.arrayBuffer()));
+          }
+          if (rig.stems !== stems) return;
+          stems.guitars = guitars;
+        } catch (_) {
+          return;  // replaced by a newer version meanwhile, which is announced as well
+        }
+        try {
+          await updateRigMedia();
+        } catch (e) {
+          if (rig.stems === stems) rigProblem("Could not use your rig: " + (e.message || e));
+        }
+      },
+      rigFailed: function (song, message) {
+        if (rig.song === song) rigNote("Could not use your rig: " + message);
+      }
     };
     post({ type: "page_ready" });
   })();

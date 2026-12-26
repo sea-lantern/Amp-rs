@@ -5,12 +5,16 @@
 //!   executable and served through a custom protocol.
 //! - The tab plays on its own tempo with alphaTab's synthesizer through the standard Windows
 //!   audio output, independent of the real-time guitar DSP.
+//! - Optionally the guitars of the tab are played through the amp and effects; see [`rig`].
 //! - The notes of the beat being played are sent back so the main window can show them.
 //!
 //! Like the YouTube player, the window runs on its own thread with its own `tao` event loop.
 
+pub mod rig;
+
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
@@ -18,6 +22,7 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
+use self::rig::TabAudio;
 use crate::webview_loop::{WindowCommand, WindowProxy, build_event_loop};
 
 const TAB_PLAYER_HTML: &str = include_str!("../../resources/tab_player.html");
@@ -69,6 +74,14 @@ pub enum TabEvent {
     PlayState {
         playing: bool,
     },
+    /// The clean guitars of a tab have arrived in [`TabAudio`].
+    Stems {
+        song: u64,
+    },
+    /// The guitars now play through the rig (`None`), or why not.
+    Rig {
+        error: Option<String>,
+    },
     Error(String),
 }
 
@@ -81,6 +94,17 @@ pub enum TabCommand {
         name: String,
     },
     Clear,
+    /// Whether to play the guitars through the rig.
+    SetRig(bool),
+    /// The guitars rendered through the rig can be fetched from [`TabAudio`].
+    RigReady {
+        song: u64,
+        version: u64,
+    },
+    RigFailed {
+        song: u64,
+        message: String,
+    },
     Shutdown,
 }
 
@@ -92,6 +116,8 @@ enum IpcMessage {
     TabLoaded(TabInfo),
     TabNotes { notes: Vec<TabNote> },
     TabState { playing: bool },
+    TabStems { song: u64 },
+    TabRig { error: Option<String> },
     TabError { message: String },
 }
 
@@ -102,6 +128,8 @@ impl From<IpcMessage> for TabEvent {
             IpcMessage::TabLoaded(info) => Self::Loaded(info),
             IpcMessage::TabNotes { notes } => Self::Notes(notes),
             IpcMessage::TabState { playing } => Self::PlayState { playing },
+            IpcMessage::TabStems { song } => Self::Stems { song },
+            IpcMessage::TabRig { error } => Self::Rig { error },
             IpcMessage::TabError { message } => Self::Error(message),
         }
     }
@@ -121,6 +149,16 @@ fn command_to_js(cmd: &TabCommand) -> Option<String> {
             ))
         }
         TabCommand::Clear => Some("window.ampTab && window.ampTab.clear();".to_string()),
+        TabCommand::SetRig(on) => Some(format!("window.ampTab && window.ampTab.setRig({on});")),
+        TabCommand::RigReady { song, version } => Some(format!(
+            "window.ampTab && window.ampTab.rigReady({song}, {version});"
+        )),
+        TabCommand::RigFailed { song, message } => {
+            let message = serde_json::Value::from(message.as_str());
+            Some(format!(
+                "window.ampTab && window.ampTab.rigFailed({song}, {message});"
+            ))
+        }
         TabCommand::Show | TabCommand::Shutdown => None,
     }
 }
@@ -134,6 +172,34 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/alphatab/soundfont/sonivox.sf3" => Some(("application/octet-stream", SONIVOX_SF3)),
         _ => None,
     }
+}
+
+type PageResponse = (u16, &'static str, Cow<'static, [u8]>);
+
+/// Answers a request of the page: its files and the audio exchanged for [`rig`].
+fn respond(audio: &TabAudio, path: &str, body: &[u8]) -> PageResponse {
+    const BYTES: &str = "application/octet-stream";
+    if let Some((mime, file)) = asset(path) {
+        return (200, mime, Cow::Borrowed(file));
+    }
+    let numbers = |rest: &str| -> Option<(u64, usize)> {
+        let (id, track) = rest.split_once('/')?;
+        Some((id.parse().ok()?, track.parse().ok()?))
+    };
+    if let Some((song, track)) = path.strip_prefix("/rig/clean/").and_then(numbers) {
+        let status = if audio.add_clean(song, track, body) {
+            200
+        } else {
+            409
+        };
+        return (status, BYTES, Cow::Borrowed(&[]));
+    }
+    if let Some((version, track)) = path.strip_prefix("/rig/played/").and_then(numbers)
+        && let Some(samples) = audio.rendered(version, track)
+    {
+        return (200, BYTES, Cow::Owned(samples.to_vec()));
+    }
+    (404, "text/plain", Cow::Borrowed(b"Not found"))
 }
 
 fn webview_user_data_dir() -> Option<PathBuf> {
@@ -158,13 +224,13 @@ pub struct TabWebViewHost {
 
 impl TabWebViewHost {
     /// Spawns the window thread and waits for its initialization.
-    pub fn spawn() -> Result<Self> {
+    pub fn spawn(audio: Arc<TabAudio>) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<TabEvent>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<WindowProxy>>(1);
 
         let thread = std::thread::Builder::new()
             .name("amp-rs-tab-webview".to_string())
-            .spawn(move || run_tab_thread(init_tx, event_tx))
+            .spawn(move || run_tab_thread(init_tx, event_tx, audio))
             .map_err(|err| anyhow!("Failed to spawn Tab Player thread: {err}"))?;
 
         let proxy = init_rx
@@ -200,7 +266,11 @@ impl Drop for TabWebViewHost {
     }
 }
 
-fn run_tab_thread(init_tx: mpsc::SyncSender<Result<WindowProxy>>, event_tx: Sender<TabEvent>) {
+fn run_tab_thread(
+    init_tx: mpsc::SyncSender<Result<WindowProxy>>,
+    event_tx: Sender<TabEvent>,
+    audio: Arc<TabAudio>,
+) {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
@@ -239,16 +309,13 @@ fn run_tab_thread(init_tx: mpsc::SyncSender<Result<WindowProxy>>, event_tx: Send
     let ipc_tx = event_tx.clone();
 
     let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_custom_protocol("amptab".into(), |_webview_id, request| {
-            let (status, mime, body) = match asset(request.uri().path()) {
-                Some((mime, body)) => (200, mime, body),
-                None => (404, "text/plain", &b"Not found"[..]),
-            };
+        .with_custom_protocol("amptab".into(), move |_webview_id, request| {
+            let (status, mime, body) = respond(&audio, request.uri().path(), request.body());
             Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, mime)
-                .body(Cow::Borrowed(body))
-                .unwrap_or_else(|_| Response::new(Cow::Borrowed(body)))
+                .body(body)
+                .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[])))
         })
         .with_autoplay(true)
         .with_ipc_handler(
@@ -376,7 +443,8 @@ mod tests {
             }
         }
 
-        let mut host = TabWebViewHost::spawn().unwrap();
+        let renderer = rig::RigRenderer::default();
+        let mut host = TabWebViewHost::spawn(renderer.audio()).unwrap();
         wait_for(&host, |e| *e == TabEvent::PageReady);
         assert!(host.send(TabCommand::Load {
             tex: DEMO_TAB.to_string(),
@@ -388,6 +456,31 @@ mod tests {
             TabEvent::Loaded(info) => assert_eq!(info.bars, 8),
             other => panic!("{other:?}"),
         }
+
+        // Its guitars go through a rig and come back.
+        assert!(host.send(TabCommand::SetRig(true)));
+        let TabEvent::Stems { song } = wait_for(&host, |e| matches!(e, TabEvent::Stems { .. }))
+        else {
+            unreachable!()
+        };
+        let rig = rig::Rig::new(
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        renderer.start(song, rig);
+        let version = loop {
+            match renderer.poll() {
+                Some(rig::RenderResult::Ready { version, .. }) => break version,
+                Some(other) => panic!("{other:?}"),
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        };
+        assert!(host.send(TabCommand::RigReady { song, version }));
+        let event = wait_for(&host, |e| {
+            matches!(e, TabEvent::Rig { .. } | TabEvent::Error(_))
+        });
+        assert_eq!(event, TabEvent::Rig { error: None });
         host.shutdown();
         assert!(!host.send(TabCommand::Show));
     }
@@ -421,5 +514,22 @@ mod tests {
         assert!(TAB_PLAYER_HTML.contains("/alphatab/font/"));
         assert!(TAB_PLAYER_HTML.contains("/alphatab/soundfont/sonivox.sf3"));
         assert!(asset("/favicon.ico").is_none());
+    }
+
+    #[test]
+    fn exchanges_rig_audio_with_the_page() {
+        let audio = TabAudio::default();
+        assert_eq!(respond(&audio, "/index.html", &[]).0, 200);
+        assert_eq!(respond(&audio, "/rig/clean/1/0", &[0; 8]).0, 200);
+        assert_eq!(respond(&audio, "/rig/clean/1/0", &[0; 3]).0, 409);
+        for path in [
+            "/rig/played/1/0",
+            "/rig/clean/1",
+            "/rig/clean/a/b",
+            "/rig/clean/-1/0",
+            "/rig",
+        ] {
+            assert_eq!(respond(&audio, path, &[]).0, 404, "{path}");
+        }
     }
 }

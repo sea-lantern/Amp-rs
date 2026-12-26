@@ -2,6 +2,7 @@
 //! separate player window.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use tracing::error;
@@ -9,13 +10,17 @@ use tracing::error;
 use crate::config::TunerView;
 use crate::dsp::note_detector::{MAX_CAPO, TuningPreset};
 use crate::dsp::tuner::NOTE_NAMES;
+use crate::tab::rig::{RenderResult, Rig, RigRenderer, TabRigConfig};
 use crate::tab::{DEMO_TAB, TabCommand, TabEvent, TabInfo, TabNote, TabWebViewHost};
 use crate::ui::app::{AmpApp, OptionalTab};
 use crate::ui::theme::{Palette, accent_button, section_title, sub_card};
-use crate::ui::widgets::status_pill_led;
+use crate::ui::widgets::{status_chip, status_pill_led};
 
 /// Far above any real tab; keeps a wrongly picked file from being pushed into the page.
 const MAX_TAB_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A tab is rendered again once the rig has not changed for this long.
+const RIG_SETTLE_TIME: Duration = Duration::from_millis(400);
 
 /// State of the Tab Player module and its window.
 #[derive(Default)]
@@ -33,12 +38,25 @@ pub struct TabPanel {
     info: Option<TabInfo>,
     notes: Vec<TabNote>,
     error: Option<String>,
+    /// Playing the tab through the guitar's rig.
+    pub(super) rig: TabRigConfig,
+    renderer: RigRenderer,
+    /// The tab whose clean guitars are there to be rendered.
+    rig_song: Option<u64>,
+    /// The rig the tab was last rendered, or is being rendered, through.
+    rendered_rig: Option<Rig>,
+    /// A changed rig, and since when.
+    changed_rig: Option<(Rig, Instant)>,
+    /// The tab is heard through the rig, not through the built-in sounds.
+    rig_playing: bool,
+    rig_error: Option<String>,
 }
 
 impl TabPanel {
-    pub(super) fn new(path: Option<PathBuf>) -> Self {
+    pub(super) fn new(path: Option<PathBuf>, rig: TabRigConfig) -> Self {
         Self {
             path,
+            rig,
             ..Self::default()
         }
     }
@@ -52,7 +70,71 @@ impl TabPanel {
     }
 
     pub(super) fn shutdown(&mut self) {
+        self.forget_rig_audio();
         self.host = None;
+    }
+
+    pub(super) fn is_rendering(&self) -> bool {
+        self.renderer.progress().is_some()
+    }
+
+    /// Renders the tab again when the rig has changed, and passes on what is ready.
+    pub(super) fn update_rig(&mut self, current: Rig) {
+        let (Some(host), Some(song), true) = (&self.host, self.rig_song, self.rig.enabled) else {
+            return;
+        };
+        match self.renderer.poll() {
+            Some(RenderResult::Ready { song, version }) => {
+                host.send(TabCommand::RigReady { song, version });
+            }
+            Some(RenderResult::Failed(message)) => {
+                host.send(TabCommand::RigFailed {
+                    song,
+                    message: message.clone(),
+                });
+                self.rig_error = Some(message);
+            }
+            None => {}
+        }
+        if self.rendered_rig.as_ref() == Some(&current) {
+            self.changed_rig = None;
+            return;
+        }
+        let settled = match &self.changed_rig {
+            // The first render need not wait.
+            _ if self.rendered_rig.is_none() => true,
+            Some((rig, since)) if *rig == current => since.elapsed() >= RIG_SETTLE_TIME,
+            _ => {
+                self.changed_rig = Some((current.clone(), Instant::now()));
+                false
+            }
+        };
+        if settled {
+            self.changed_rig = None;
+            self.rendered_rig = Some(current.clone());
+            self.renderer.start(song, current);
+        }
+    }
+
+    fn set_rig_enabled(&mut self, enabled: bool) {
+        self.rig.enabled = enabled;
+        if !enabled {
+            self.forget_rig_audio();
+        }
+        if let Some(host) = &self.host
+            && self.page_ready
+        {
+            host.send(TabCommand::SetRig(enabled));
+        }
+    }
+
+    fn forget_rig_audio(&mut self) {
+        self.rig_song = None;
+        self.rendered_rig = None;
+        self.changed_rig = None;
+        self.rig_playing = false;
+        self.rig_error = None;
+        self.renderer.clear();
     }
 
     /// Shows the window, creating it if needed.
@@ -67,7 +149,8 @@ impl TabPanel {
         self.page_ready = false;
         self.playing = false;
         self.notes.clear();
-        match TabWebViewHost::spawn() {
+        self.forget_rig_audio();
+        match TabWebViewHost::spawn(self.renderer.audio()) {
             Ok(host) => {
                 self.host = Some(host);
                 self.error = None;
@@ -109,6 +192,7 @@ impl TabPanel {
         self.name = Some(name.clone());
         self.info = None;
         self.error = None;
+        self.forget_rig_audio();
         let cmd = TabCommand::Load { tex, name };
         match &self.host {
             Some(host) if self.page_ready => {
@@ -122,6 +206,7 @@ impl TabPanel {
         if let Some(host) = &self.host {
             host.send(TabCommand::Clear);
         }
+        self.forget_rig_audio();
         self.path = None;
         self.pending = None;
         self.name = None;
@@ -133,8 +218,11 @@ impl TabPanel {
         match event {
             TabEvent::PageReady => {
                 self.page_ready = true;
-                if let (Some(host), Some(cmd)) = (&self.host, self.pending.take()) {
-                    host.send(cmd);
+                if let Some(host) = &self.host {
+                    host.send(TabCommand::SetRig(self.rig.enabled));
+                    if let Some(cmd) = self.pending.take() {
+                        host.send(cmd);
+                    }
                 }
             }
             TabEvent::WindowOpened => self.window_open = true,
@@ -142,6 +230,14 @@ impl TabPanel {
             TabEvent::Loaded(info) => self.info = Some(info),
             TabEvent::Notes(notes) => self.notes = notes,
             TabEvent::PlayState { playing } => self.playing = playing,
+            TabEvent::Stems { song } => {
+                self.rig_song = Some(song);
+                self.rendered_rig = None;
+            }
+            TabEvent::Rig { error } => {
+                self.rig_playing = error.is_none();
+                self.rig_error = error;
+            }
             TabEvent::Error(message) => self.error = Some(message),
         }
     }
@@ -194,6 +290,14 @@ impl AmpApp {
                 self.tuner_capo = info.capo.min(MAX_CAPO);
             }
             self.tab.handle_event(event);
+        }
+        if self.tab.rig.enabled {
+            let rig = Rig::new(
+                &self.dsp_config,
+                &self.state.read_dsp_params(),
+                &self.tab.rig,
+            );
+            self.tab.update_rig(rig);
         }
     }
 
@@ -316,7 +420,90 @@ impl AmpApp {
             if let Some(err) = &self.tab.error {
                 ui.label(RichText::new(err).size(11.5).color(Palette::LED_RED));
             }
+
+            ui.add_space(6.0);
+            self.render_tab_rig(ui);
         });
+    }
+
+    /// Switches for playing the tab through the guitar's rig, and its parts.
+    fn render_tab_rig(&mut self, ui: &mut egui::Ui) {
+        let mut rig = self.tab.rig;
+        ui.horizontal_wrapped(|ui| {
+            if status_chip(
+                ui,
+                "Play through my rig",
+                Palette::LED_GREEN,
+                rig.enabled,
+                rig.enabled,
+            )
+            .on_hover_text(
+                "Play the guitars of the tab with your pedals, amp, cabinet and effects. \
+                 Changes to them are followed while the tab plays.",
+            )
+            .clicked()
+            {
+                rig.enabled = !rig.enabled;
+            }
+            if !rig.enabled {
+                return;
+            }
+            let pedals = self.dsp_config.pedal_paths.iter().zip(&self.pedals);
+            // A part that is off or empty in the rig has nothing to add to the tab.
+            for (label, used, in_rig) in [
+                ("Gate", &mut rig.gate, self.gate.enabled),
+                (
+                    "Pedals",
+                    &mut rig.pedals,
+                    pedals
+                        .into_iter()
+                        .any(|(path, pedal)| path.is_some() && pedal.enabled),
+                ),
+                (
+                    "Amp",
+                    &mut rig.amp,
+                    self.dsp_config.nam_path.is_some() && !self.amp_bypass,
+                ),
+                ("EQ", &mut rig.eq, self.eq.enabled),
+                (
+                    "Cab",
+                    &mut rig.cab,
+                    self.dsp_config.ir_path.is_some() && !self.ir_bypass,
+                ),
+                ("Delay", &mut rig.delay, self.delay.enabled),
+                ("Reverb", &mut rig.reverb, self.reverb.enabled),
+            ] {
+                let hint = match (*used, in_rig) {
+                    (true, true) => "Used for the tab; click to leave it out",
+                    (true, false) => "Used for the tab once it is on in your rig",
+                    (false, _) => "Left out for the tab; click to use it",
+                };
+                if status_chip(ui, label, Palette::LED_GREEN, *used && in_rig, *used)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    *used = !*used;
+                }
+            }
+        });
+        if rig.enabled != self.tab.rig.enabled {
+            self.tab.set_rig_enabled(rig.enabled);
+        }
+        self.tab.rig = rig;
+
+        let (text, color) = if let Some(err) = &self.tab.rig_error {
+            (err.clone(), Palette::LED_RED)
+        } else if let Some(progress) = self.tab.renderer.progress() {
+            (
+                format!("Applying your rig... {:.0}%", progress * 100.0),
+                Palette::TEXT_MUTED,
+            )
+        } else if self.tab.rig_playing {
+            ("Playing through your rig".to_string(), Palette::LED_GREEN)
+        } else {
+            return;
+        };
+        ui.label(RichText::new(text).size(11.5).color(color));
     }
 }
 

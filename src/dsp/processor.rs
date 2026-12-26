@@ -51,7 +51,7 @@ impl Default for PedalSlotParams {
 }
 
 /// Configuration used off the real-time thread to construct a [`Processor`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessorConfig {
     /// Optional paths to pre-amp pedal/effector `.nam` / `.namb` files.
     pub pedal_paths: [Option<PathBuf>; MAX_PEDAL_SLOTS],
@@ -78,7 +78,7 @@ impl Default for ProcessorConfig {
 }
 
 /// Real-time parameters read on each audio block.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DspParams {
     pub input_gain_db: f32,
     pub output_volume_db: f32,

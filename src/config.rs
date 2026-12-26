@@ -10,6 +10,7 @@ use crate::dsp::note_detector::TuningPreset;
 use crate::dsp::processor::DEFAULT_IR_PARTITION_SIZE;
 use crate::preset::Preset;
 use crate::recorder::TimeSignature;
+use crate::tab::rig::TabRigConfig;
 use crate::youtube::session::YoutubeEntry;
 
 pub const APP_CONFIG_VERSION: u32 = 1;
@@ -89,6 +90,8 @@ pub struct UiConfig {
     pub show_recorder_panel: bool,
     /// Tab reopened together with the Tab Player window.
     pub last_tab_path: Option<PathBuf>,
+    /// Playing tabs through the guitar's rig.
+    pub tab_rig: TabRigConfig,
 }
 
 /// Persisted Recorder, Playback & Metronome preferences.

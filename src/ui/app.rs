@@ -453,7 +453,7 @@ impl AmpApp {
             tuner_tuning: launch.ui.tuner_tuning,
             tuner_capo: launch.ui.tuner_capo.min(MAX_CAPO),
             note_detector: NoteDetector::new(),
-            tab: TabPanel::new(launch.ui.last_tab_path.clone()),
+            tab: TabPanel::new(launch.ui.last_tab_path.clone(), launch.ui.tab_rig),
             active_preset_name: launch.initial_preset_name,
             preset_status: None,
             pedals,
@@ -587,6 +587,7 @@ impl AmpApp {
                 show_youtube_panel: self.show_youtube_panel,
                 show_recorder_panel: self.show_recorder_panel,
                 last_tab_path: self.tab.path.clone(),
+                tab_rig: self.tab.rig,
             },
             youtube: YoutubeConfig {
                 last_url: if self.youtube_url_input.trim().is_empty() {
@@ -2114,7 +2115,8 @@ impl eframe::App for AmpApp {
             || self.loading_pedals.iter().any(|&l| l)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.youtube_state.window_open || self.tab.window_open {
+        } else if self.youtube_state.window_open || self.tab.window_open || self.tab.is_rendering()
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.pending_config_save_since.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
