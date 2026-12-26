@@ -56,6 +56,96 @@ impl Default for TabRigConfig {
     }
 }
 
+/// State of the rig switches in the player window.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RigStatus {
+    pub enabled: bool,
+    pub parts: Vec<RigPart>,
+    /// Percentage of a render in progress.
+    pub progress: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RigPart {
+    pub name: PartName,
+    /// Chosen for tabs.
+    pub used: bool,
+    /// On, and loaded, in the rig itself.
+    pub in_rig: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartName {
+    Gate,
+    Pedals,
+    Amp,
+    Eq,
+    Cab,
+    Delay,
+    Reverb,
+}
+
+impl PartName {
+    /// In the order of the signal.
+    pub const ALL: [Self; 7] = [
+        Self::Gate,
+        Self::Pedals,
+        Self::Amp,
+        Self::Eq,
+        Self::Cab,
+        Self::Delay,
+        Self::Reverb,
+    ];
+}
+
+impl TabRigConfig {
+    pub fn part(&mut self, name: PartName) -> &mut bool {
+        match name {
+            PartName::Gate => &mut self.gate,
+            PartName::Pedals => &mut self.pedals,
+            PartName::Amp => &mut self.amp,
+            PartName::Eq => &mut self.eq,
+            PartName::Cab => &mut self.cab,
+            PartName::Delay => &mut self.delay,
+            PartName::Reverb => &mut self.reverb,
+        }
+    }
+
+    pub fn status(
+        mut self,
+        config: &ProcessorConfig,
+        params: &DspParams,
+        progress: Option<f32>,
+    ) -> RigStatus {
+        let in_rig = |name| match name {
+            PartName::Gate => params.gate.enabled,
+            PartName::Pedals => config
+                .pedal_paths
+                .iter()
+                .zip(&params.pedals)
+                .any(|(path, pedal)| path.is_some() && pedal.enabled),
+            PartName::Amp => config.nam_path.is_some() && !params.amp_bypass,
+            PartName::Eq => params.eq.enabled,
+            PartName::Cab => config.ir_path.is_some() && !params.ir_bypass,
+            PartName::Delay => params.delay.enabled,
+            PartName::Reverb => params.reverb.enabled,
+        };
+        RigStatus {
+            enabled: self.enabled,
+            parts: PartName::ALL
+                .into_iter()
+                .map(|name| RigPart {
+                    name,
+                    used: *self.part(name),
+                    in_rig: in_rig(name),
+                })
+                .collect(),
+            progress: progress.map(|p| (p * 100.0) as u8),
+        }
+    }
+}
+
 /// Everything that decides how a rendered tab sounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rig {
@@ -175,7 +265,8 @@ impl TabAudio {
     /// Appends 32-bit float samples to a clean guitar track. `false` if they are of no use.
     pub fn add_clean(&self, song: u64, track: usize, bytes: &[u8]) -> bool {
         let mut shared = self.lock();
-        if song < shared.song || !bytes.len().is_multiple_of(4) {
+        let (samples, rest) = bytes.as_chunks::<4>();
+        if song < shared.song || !rest.is_empty() {
             return false;
         }
         if song > shared.song {
@@ -185,9 +276,7 @@ impl TabAudio {
                 ..Shared::default()
             };
         }
-        let samples = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let samples = samples.iter().map(|&b| f32::from_le_bytes(b));
         Arc::make_mut(shared.clean.entry(track).or_default()).extend(samples);
         true
     }
@@ -485,8 +574,10 @@ mod tests {
         let bytes = audio.rendered(version, track)?;
         Some(
             bytes
-                .chunks_exact(2)
-                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / f32::from(i16::MAX))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f32::from(i16::from_le_bytes(b)) / f32::from(i16::MAX))
                 .collect(),
         )
     }
@@ -551,6 +642,33 @@ mod tests {
                 &DspParams::default(),
                 &TabRigConfig::default()
             )
+        );
+    }
+
+    #[test]
+    fn status_tells_choice_and_rig_apart() {
+        let (config, mut params) = all_on();
+        params.delay.enabled = false;
+        params.amp_bypass = true;
+        let mut parts = TabRigConfig::default();
+        *parts.part(PartName::Eq) = false;
+        assert!(!parts.eq && parts.amp);
+        let status = parts.status(&config, &params, Some(0.426));
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::json!({
+                "enabled": false,
+                "parts": [
+                    {"name": "gate", "used": true, "in_rig": true},
+                    {"name": "pedals", "used": true, "in_rig": true},
+                    {"name": "amp", "used": true, "in_rig": false},
+                    {"name": "eq", "used": false, "in_rig": true},
+                    {"name": "cab", "used": true, "in_rig": true},
+                    {"name": "delay", "used": true, "in_rig": false},
+                    {"name": "reverb", "used": true, "in_rig": true},
+                ],
+                "progress": 42,
+            })
         );
     }
 

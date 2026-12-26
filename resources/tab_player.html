@@ -28,6 +28,21 @@
     #toolbar button.on { background: #1f5a3a; border-color: #38d67c; }
     #toolbar button:disabled { opacity: .45; cursor: default; }
     #toolbar input[type=range] { width: 90px; }
+    #toolbar .spacer { flex: 1; }
+    #rig {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      padding: 6px 10px; background: #12151c; border-top: 1px solid #2c3240; font-size: 12px;
+    }
+    #rig button {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; cursor: pointer;
+      background: #1b1f29; color: #8b95a5; border: 1px solid #3a4252; border-radius: 5px; font-size: 12px;
+    }
+    #rig button.on { background: #1f5a3a; border-color: #38d67c; color: #f0f4f8; }
+    #rig button i { width: 7px; height: 7px; border-radius: 50%; background: #3a4252; }
+    #rig button.lit i { background: #38d67c; box-shadow: 0 0 5px #38d67c; }
+    #rig-parts { display: contents; }
+    #rig .muted { color: #8b95a5; margin-left: 6px; }
+    #tab { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; position: relative; }
     #fingering {
       display: flex; gap: 18px; align-items: center;
       padding: 6px 12px 8px; background: #12151c; border-bottom: 1px solid #2c3240;
@@ -42,7 +57,7 @@
     .at-cursor-beat { background: rgba(236, 168, 62, 0.85); width: 3px; }
     .at-selection div { background: rgba(76, 194, 232, 0.25); }
     #message {
-      position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center;
+      position: absolute; inset: 0; z-index: 2000; display: flex; align-items: center;
       justify-content: center; padding: 24px; text-align: center; white-space: pre-wrap;
       background: #0d0f14; color: #8b95a5; font-size: 13px; line-height: 1.5;
     }
@@ -51,6 +66,9 @@
 <body>
   <div id="player">
     <div id="toolbar">
+      <button id="open" title="Open an alphaTex file (.atex)">Load Tab…</button>
+      <button id="demo" title="Load the built-in example">Demo</button>
+      <button id="clear" title="Close this tab" hidden>Clear</button>
       <span class="name" id="name"></span>
       <label id="track-wrap" title="Track to show and follow" hidden>Track <select id="track"></select></label>
       <button id="solo" title="Hear only the selected track" hidden>Solo</button>
@@ -65,16 +83,24 @@
       <label title="Volume of the tab playback">Tab sound
         <input type="range" id="volume" min="0" max="100" step="5" value="70" /></label>
       <span class="muted" id="position"></span>
+      <span class="spacer"></span>
+      <button id="fretboard" title="Follow the tab on the tuner's fretboard in the main window">Show on Fretboard</button>
+    </div>
+    <div id="rig">
+      <button id="use-rig" title="Play the guitars of the tab with your pedals, amp, cabinet and effects. Changes to them are followed while the tab plays."><i></i>Play through my rig</button>
+      <span id="rig-parts" hidden></span>
       <span class="muted" id="status"></span>
     </div>
+    <div id="tab">
     <div id="fingering">
       <div><div class="cap">NOW<b id="now-label"></b></div><svg id="now" width="250" height="112"></svg></div>
       <div><div class="cap">NEXT<b id="next-label"></b></div><svg id="next" width="250" height="112"></svg></div>
       <div class="legend">● fretted (number = fret), ○ open string, × muted. String 1 (high) on top, like the tab.</div>
     </div>
     <div id="scroll"><div id="score"></div></div>
+    <div id="message">Load an alphaTex tab (.atex) to get started.</div>
+    </div>
   </div>
-  <div id="message">Load an alphaTex tab (.atex) from Tab Player in the Amp-rs main window.</div>
   <script src="/alphatab/alphaTab.min.js"></script>
   <script>
   (function () {
@@ -87,7 +113,7 @@
     let failed = false;
     let lastNotes = "[]";
     // Playing the guitars through the amp and effects of Amp-rs; see "Rig" below.
-    const rig = { on: false, song: 0, stems: null, media: null, note: "" };
+    const rig = { on: false, song: 0, stems: null, media: null, note: "", progress: null };
 
     function post(msg) {
       if (window.ipc) window.ipc.postMessage(JSON.stringify(msg));
@@ -129,8 +155,12 @@
     function updateTransport() {
       const usable = loaded && playerReady;
       $("play").disabled = !usable;
+      $("clear").hidden = !loaded;
       $("stop").disabled = !usable;
-      $("status").textContent = !loaded ? "" : !playerReady ? "Loading sounds…" : rig.note;
+      $("status").textContent = !loaded ? ""
+        : !playerReady ? "Loading sounds…"
+        : rig.progress !== null ? "Applying your rig… " + rig.progress + "%"
+        : rig.note;
     }
 
     // ---- Notes of a beat --------------------------------------------------
@@ -590,6 +620,35 @@
       applyCountIn();
     }
 
+    // Switches of the rig, as Amp-rs reports them.
+    const PART_LABELS = {
+      gate: "Gate", pedals: "Pedals", amp: "Amp", eq: "EQ", cab: "Cab", delay: "Delay", reverb: "Reverb"
+    };
+
+    function showRigStatus(status) {
+      $("use-rig").classList.toggle("on", status.enabled);
+      $("use-rig").classList.toggle("lit", status.enabled);
+      $("rig-parts").hidden = !status.enabled;
+      $("rig-parts").replaceChildren(...status.parts.map(({ name, used, in_rig }) => {
+        const button = document.createElement("button");
+        button.append(document.createElement("i"), PART_LABELS[name]);
+        button.classList.toggle("on", used);
+        button.classList.toggle("lit", used && in_rig);
+        button.title = !used ? "Left out for the tab; click to use it"
+          : in_rig ? "Used for the tab; click to leave it out"
+          : "Used for the tab once it is on in your rig";
+        button.addEventListener("click", () => {
+          button.classList.toggle("on", !used);
+          button.classList.toggle("lit", !used && in_rig);
+          button.blur();
+          post({ type: "use_rig_part", name: name, used: !used });
+        });
+        return button;
+      }));
+      rig.progress = status.progress;
+      updateTransport();
+    }
+
     // ---- Transport --------------------------------------------------------
     function isPlaying() {
       return api.playerState === alphaTab.synth.PlayerState.Playing;
@@ -714,6 +773,15 @@
         handler($(id));
       });
     }
+    onClick("open", () => post({ type: "open_file" }));
+    onClick("clear", () => post({ type: "clear_tab" }));
+    onClick("demo", () => post({ type: "open_demo" }));
+    onClick("fretboard", () => post({ type: "show_fretboard" }));
+    onClick("use-rig", (button) => {
+      const on = button.classList.toggle("on");
+      button.classList.toggle("lit", on);
+      post({ type: "use_rig", on: on });
+    });
     onClick("play", playPause);
     onClick("stop", () => { stopCountIn(); api.stop(); });
     onClick("solo", (button) => {
@@ -752,13 +820,15 @@
       },
       clear: function () {
         unload();
+        $("name").textContent = "";
         showMessage(EMPTY_MESSAGE);
       },
       stop: function () { stopCountIn(); if (api) api.stop(); },
-      setRig: function (on) {
-        if (rig.on === on) return;
-        rig.on = on;
-        if (!on) dropRig();
+      setRig: function (status) {
+        showRigStatus(status);
+        if (rig.on === status.enabled) return;
+        rig.on = status.enabled;
+        if (!rig.on) dropRig();
         else if (loaded) prepareRig();
       },
       // The guitars have been played through the rig, for the first time or anew.

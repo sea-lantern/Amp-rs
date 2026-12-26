@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::config::TunerView;
 use crate::dsp::note_detector::{MAX_CAPO, TuningPreset};
 use crate::dsp::tuner::NOTE_NAMES;
-use crate::tab::rig::{RenderResult, Rig, RigRenderer, TabRigConfig};
+use crate::tab::rig::{RenderResult, Rig, RigRenderer, RigStatus, TabRigConfig};
 use crate::tab::{DEMO_TAB, TabCommand, TabEvent, TabInfo, TabNote, TabWebViewHost};
 use crate::ui::app::{AmpApp, OptionalTab};
 use crate::ui::theme::{Palette, accent_button, section_title, sub_card};
-use crate::ui::widgets::{status_chip, status_pill_led};
+use crate::ui::widgets::status_pill_led;
 
 /// Far above any real tab; keeps a wrongly picked file from being pushed into the page.
 const MAX_TAB_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -47,9 +47,7 @@ pub struct TabPanel {
     rendered_rig: Option<Rig>,
     /// A changed rig, and since when.
     changed_rig: Option<(Rig, Instant)>,
-    /// The tab is heard through the rig, not through the built-in sounds.
-    rig_playing: bool,
-    rig_error: Option<String>,
+    shown_rig: Option<RigStatus>,
 }
 
 impl TabPanel {
@@ -88,11 +86,7 @@ impl TabPanel {
                 host.send(TabCommand::RigReady { song, version });
             }
             Some(RenderResult::Failed(message)) => {
-                host.send(TabCommand::RigFailed {
-                    song,
-                    message: message.clone(),
-                });
-                self.rig_error = Some(message);
+                host.send(TabCommand::RigFailed { song, message });
             }
             None => {}
         }
@@ -121,10 +115,16 @@ impl TabPanel {
         if !enabled {
             self.forget_rig_audio();
         }
+    }
+
+    /// Keeps the switches of the player window up to date.
+    fn show_rig_status(&mut self, status: RigStatus) {
         if let Some(host) = &self.host
             && self.page_ready
+            && self.shown_rig.as_ref() != Some(&status)
         {
-            host.send(TabCommand::SetRig(enabled));
+            host.send(TabCommand::SetRig(status.clone()));
+            self.shown_rig = Some(status);
         }
     }
 
@@ -132,8 +132,6 @@ impl TabPanel {
         self.rig_song = None;
         self.rendered_rig = None;
         self.changed_rig = None;
-        self.rig_playing = false;
-        self.rig_error = None;
         self.renderer.clear();
     }
 
@@ -218,11 +216,9 @@ impl TabPanel {
         match event {
             TabEvent::PageReady => {
                 self.page_ready = true;
-                if let Some(host) = &self.host {
-                    host.send(TabCommand::SetRig(self.rig.enabled));
-                    if let Some(cmd) = self.pending.take() {
-                        host.send(cmd);
-                    }
+                self.shown_rig = None;
+                if let (Some(host), Some(cmd)) = (&self.host, self.pending.take()) {
+                    host.send(cmd);
                 }
             }
             TabEvent::WindowOpened => self.window_open = true,
@@ -234,10 +230,16 @@ impl TabPanel {
                 self.rig_song = Some(song);
                 self.rendered_rig = None;
             }
-            TabEvent::Rig { error } => {
-                self.rig_playing = error.is_none();
-                self.rig_error = error;
+            TabEvent::RigPlaying { error } => {
+                if let Some(error) = error {
+                    warn!(error, "The tab does not play through the rig");
+                }
             }
+            TabEvent::UseRig(on) => self.set_rig_enabled(on),
+            TabEvent::UseRigPart { name, used } => *self.rig.part(name) = used,
+            // Handled by the main window.
+            TabEvent::OpenFile | TabEvent::OpenDemo | TabEvent::ShowFretboard => {}
+            TabEvent::Clear => self.clear(),
             TabEvent::Error(message) => self.error = Some(message),
         }
     }
@@ -289,16 +291,30 @@ impl AmpApp {
                 self.tuner_tuning = preset;
                 self.tuner_capo = info.capo.min(MAX_CAPO);
             }
-            self.tab.handle_event(event);
+            match event {
+                TabEvent::OpenFile => self.load_tab_dialog(),
+                TabEvent::OpenDemo => self.load_demo_tab(),
+                TabEvent::ShowFretboard => self.show_tab_on_fretboard(),
+                event => self.tab.handle_event(event),
+            }
         }
+        let params = self.state.read_dsp_params();
         if self.tab.rig.enabled {
-            let rig = Rig::new(
-                &self.dsp_config,
-                &self.state.read_dsp_params(),
-                &self.tab.rig,
-            );
+            let rig = Rig::new(&self.dsp_config, &params, &self.tab.rig);
             self.tab.update_rig(rig);
         }
+        let progress = self.tab.renderer.progress();
+        let status = self.tab.rig.status(&self.dsp_config, &params, progress);
+        self.tab.show_rig_status(status);
+    }
+
+    fn load_demo_tab(&mut self) {
+        self.tab.load("Demo".to_string(), DEMO_TAB.to_string());
+    }
+
+    fn show_tab_on_fretboard(&mut self) {
+        self.set_tuner_view(TunerView::Fretboard);
+        self.open_optional_tab(OptionalTab::Tuner);
     }
 
     fn load_tab_dialog(&mut self) {
@@ -333,17 +349,6 @@ impl AmpApp {
                     ("CLOSED", Palette::TEXT_MUTED, Palette::BG_SUBCARD)
                 };
                 status_pill_led(ui, label, fg, bg, playing);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Show on Fretboard")
-                        .on_hover_text("Follow the tab on the tuner's fretboard as you play")
-                        .clicked()
-                    {
-                        self.set_tuner_view(TunerView::Fretboard);
-                        self.open_optional_tab(OptionalTab::Tuner);
-                    }
-                });
             });
 
             ui.add_space(6.0);
@@ -359,13 +364,6 @@ impl AmpApp {
                 {
                     self.load_tab_dialog();
                 }
-                if ui
-                    .button("Demo")
-                    .on_hover_text("Load the built-in example")
-                    .clicked()
-                {
-                    self.tab.load("Demo".to_string(), DEMO_TAB.to_string());
-                }
                 let window_label = if self.tab.window_open {
                     "Focus Player"
                 } else {
@@ -373,13 +371,6 @@ impl AmpApp {
                 };
                 if ui.button(window_label).clicked() {
                     self.tab.open_window();
-                }
-                let has_tab = self.tab.name.is_some() || self.tab.path.is_some();
-                if ui
-                    .add_enabled(has_tab, egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    self.tab.clear();
                 }
             });
 
@@ -420,90 +411,7 @@ impl AmpApp {
             if let Some(err) = &self.tab.error {
                 ui.label(RichText::new(err).size(11.5).color(Palette::LED_RED));
             }
-
-            ui.add_space(6.0);
-            self.render_tab_rig(ui);
         });
-    }
-
-    /// Switches for playing the tab through the guitar's rig, and its parts.
-    fn render_tab_rig(&mut self, ui: &mut egui::Ui) {
-        let mut rig = self.tab.rig;
-        ui.horizontal_wrapped(|ui| {
-            if status_chip(
-                ui,
-                "Play through my rig",
-                Palette::LED_GREEN,
-                rig.enabled,
-                rig.enabled,
-            )
-            .on_hover_text(
-                "Play the guitars of the tab with your pedals, amp, cabinet and effects. \
-                 Changes to them are followed while the tab plays.",
-            )
-            .clicked()
-            {
-                rig.enabled = !rig.enabled;
-            }
-            if !rig.enabled {
-                return;
-            }
-            let pedals = self.dsp_config.pedal_paths.iter().zip(&self.pedals);
-            // A part that is off or empty in the rig has nothing to add to the tab.
-            for (label, used, in_rig) in [
-                ("Gate", &mut rig.gate, self.gate.enabled),
-                (
-                    "Pedals",
-                    &mut rig.pedals,
-                    pedals
-                        .into_iter()
-                        .any(|(path, pedal)| path.is_some() && pedal.enabled),
-                ),
-                (
-                    "Amp",
-                    &mut rig.amp,
-                    self.dsp_config.nam_path.is_some() && !self.amp_bypass,
-                ),
-                ("EQ", &mut rig.eq, self.eq.enabled),
-                (
-                    "Cab",
-                    &mut rig.cab,
-                    self.dsp_config.ir_path.is_some() && !self.ir_bypass,
-                ),
-                ("Delay", &mut rig.delay, self.delay.enabled),
-                ("Reverb", &mut rig.reverb, self.reverb.enabled),
-            ] {
-                let hint = match (*used, in_rig) {
-                    (true, true) => "Used for the tab; click to leave it out",
-                    (true, false) => "Used for the tab once it is on in your rig",
-                    (false, _) => "Left out for the tab; click to use it",
-                };
-                if status_chip(ui, label, Palette::LED_GREEN, *used && in_rig, *used)
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    *used = !*used;
-                }
-            }
-        });
-        if rig.enabled != self.tab.rig.enabled {
-            self.tab.set_rig_enabled(rig.enabled);
-        }
-        self.tab.rig = rig;
-
-        let (text, color) = if let Some(err) = &self.tab.rig_error {
-            (err.clone(), Palette::LED_RED)
-        } else if let Some(progress) = self.tab.renderer.progress() {
-            (
-                format!("Applying your rig... {:.0}%", progress * 100.0),
-                Palette::TEXT_MUTED,
-            )
-        } else if self.tab.rig_playing {
-            ("Playing through your rig".to_string(), Palette::LED_GREEN)
-        } else {
-            return;
-        };
-        ui.label(RichText::new(text).size(11.5).color(color));
     }
 }
 

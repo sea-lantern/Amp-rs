@@ -22,7 +22,7 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
-use self::rig::TabAudio;
+use self::rig::{PartName, RigStatus, TabAudio};
 use crate::webview_loop::{WindowCommand, WindowProxy, build_event_loop};
 
 const TAB_PLAYER_HTML: &str = include_str!("../../resources/tab_player.html");
@@ -79,8 +79,18 @@ pub enum TabEvent {
         song: u64,
     },
     /// The guitars now play through the rig (`None`), or why not.
-    Rig {
+    RigPlaying {
         error: Option<String>,
+    },
+    // Buttons of the page.
+    OpenFile,
+    OpenDemo,
+    Clear,
+    ShowFretboard,
+    UseRig(bool),
+    UseRigPart {
+        name: PartName,
+        used: bool,
     },
     Error(String),
 }
@@ -94,8 +104,8 @@ pub enum TabCommand {
         name: String,
     },
     Clear,
-    /// Whether to play the guitars through the rig.
-    SetRig(bool),
+    /// Whether to play the guitars through the rig, and what its switches show.
+    SetRig(RigStatus),
     /// The guitars rendered through the rig can be fetched from [`TabAudio`].
     RigReady {
         song: u64,
@@ -118,6 +128,12 @@ enum IpcMessage {
     TabState { playing: bool },
     TabStems { song: u64 },
     TabRig { error: Option<String> },
+    OpenFile,
+    OpenDemo,
+    ClearTab,
+    ShowFretboard,
+    UseRig { on: bool },
+    UseRigPart { name: PartName, used: bool },
     TabError { message: String },
 }
 
@@ -129,7 +145,13 @@ impl From<IpcMessage> for TabEvent {
             IpcMessage::TabNotes { notes } => Self::Notes(notes),
             IpcMessage::TabState { playing } => Self::PlayState { playing },
             IpcMessage::TabStems { song } => Self::Stems { song },
-            IpcMessage::TabRig { error } => Self::Rig { error },
+            IpcMessage::TabRig { error } => Self::RigPlaying { error },
+            IpcMessage::OpenFile => Self::OpenFile,
+            IpcMessage::OpenDemo => Self::OpenDemo,
+            IpcMessage::ClearTab => Self::Clear,
+            IpcMessage::ShowFretboard => Self::ShowFretboard,
+            IpcMessage::UseRig { on } => Self::UseRig(on),
+            IpcMessage::UseRigPart { name, used } => Self::UseRigPart { name, used },
             IpcMessage::TabError { message } => Self::Error(message),
         }
     }
@@ -149,7 +171,10 @@ fn command_to_js(cmd: &TabCommand) -> Option<String> {
             ))
         }
         TabCommand::Clear => Some("window.ampTab && window.ampTab.clear();".to_string()),
-        TabCommand::SetRig(on) => Some(format!("window.ampTab && window.ampTab.setRig({on});")),
+        TabCommand::SetRig(status) => {
+            let status = serde_json::to_string(status).ok()?;
+            Some(format!("window.ampTab && window.ampTab.setRig({status});"))
+        }
         TabCommand::RigReady { song, version } => Some(format!(
             "window.ampTab && window.ampTab.rigReady({song}, {version});"
         )),
@@ -458,7 +483,11 @@ mod tests {
         }
 
         // Its guitars go through a rig and come back.
-        assert!(host.send(TabCommand::SetRig(true)));
+        assert!(host.send(TabCommand::SetRig(RigStatus {
+            enabled: true,
+            parts: Vec::new(),
+            progress: None,
+        })));
         let TabEvent::Stems { song } = wait_for(&host, |e| matches!(e, TabEvent::Stems { .. }))
         else {
             unreachable!()
@@ -478,9 +507,9 @@ mod tests {
         };
         assert!(host.send(TabCommand::RigReady { song, version }));
         let event = wait_for(&host, |e| {
-            matches!(e, TabEvent::Rig { .. } | TabEvent::Error(_))
+            matches!(e, TabEvent::RigPlaying { .. } | TabEvent::Error(_))
         });
-        assert_eq!(event, TabEvent::Rig { error: None });
+        assert_eq!(event, TabEvent::RigPlaying { error: None });
         host.shutdown();
         assert!(!host.send(TabCommand::Show));
     }
