@@ -625,10 +625,16 @@
       gate: "Gate", pedals: "Pedals", amp: "Amp", eq: "EQ", cab: "Cab", delay: "Delay", reverb: "Reverb"
     };
 
+    let shownParts = "";
     function showRigStatus(status) {
+      rig.progress = status.progress;
+      updateTransport();
       $("use-rig").classList.toggle("on", status.enabled);
       $("use-rig").classList.toggle("lit", status.enabled);
       $("rig-parts").hidden = !status.enabled;
+      // Progress alone must not replace a button that is just being clicked.
+      if (JSON.stringify(status.parts) === shownParts) return;
+      shownParts = JSON.stringify(status.parts);
       $("rig-parts").replaceChildren(...status.parts.map(({ name, used, in_rig }) => {
         const button = document.createElement("button");
         button.append(document.createElement("i"), PART_LABELS[name]);
@@ -641,12 +647,11 @@
           button.classList.toggle("on", !used);
           button.classList.toggle("lit", !used && in_rig);
           button.blur();
+          shownParts = "";  // whatever Amp-rs makes of it is shown
           post({ type: "use_rig_part", name: name, used: !used });
         });
         return button;
       }));
-      rig.progress = status.progress;
-      updateTransport();
     }
 
     // ---- Transport --------------------------------------------------------
